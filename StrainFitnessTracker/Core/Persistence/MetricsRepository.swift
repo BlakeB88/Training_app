@@ -114,11 +114,13 @@ class MetricsRepository {
         let context = coreDataStack.viewContext
         let fetchRequest = NSFetchRequest<DailyMetricsEntity>(entityName: "DailyMetricsEntity")
         fetchRequest.predicate = NSPredicate(format: "date == %@", date.startOfDay as NSDate)
-        
+        // If duplicate rows exist for the day, deterministically use the newest.
+        fetchRequest.sortDescriptors = [NSSortDescriptor(key: "lastUpdated", ascending: false)]
+
         guard let entity = try context.fetch(fetchRequest).first else {
             return nil
         }
-        
+
         return convertToSimpleDailyMetrics(entity)
     }
     
@@ -132,11 +134,31 @@ class MetricsRepository {
             endDate.startOfDay as NSDate
         )
         fetchRequest.sortDescriptors = [NSSortDescriptor(key: "date", ascending: true)]
-        
+
         let entities = try context.fetch(fetchRequest)
-        return entities.compactMap { convertToSimpleDailyMetrics($0) }
+
+        // Deduplicate to a single entity per calendar day. Concurrent saves across
+        // Core Data contexts can leave more than one row for the same day, which would
+        // otherwise render as multiple points per day in the weekly charts (stacked
+        // recovery bars, a self-crossing HRV line, overlapping sleep labels). Keep the
+        // most recently updated row for each day.
+        var byDay: [Date: DailyMetricsEntity] = [:]
+        for entity in entities {
+            guard let day = entity.date?.startOfDay else { continue }
+            if let existing = byDay[day] {
+                let existingStamp = existing.lastUpdated ?? .distantPast
+                let candidateStamp = entity.lastUpdated ?? .distantPast
+                if candidateStamp >= existingStamp { byDay[day] = entity }
+            } else {
+                byDay[day] = entity
+            }
+        }
+
+        return byDay.keys.sorted()
+            .compactMap { byDay[$0] }
+            .compactMap { convertToSimpleDailyMetrics($0) }
     }
-    
+
     /// Fetch all daily metrics
     func fetchAllDailyMetrics() throws -> [SimpleDailyMetrics] {
         let context = coreDataStack.viewContext

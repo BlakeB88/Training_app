@@ -277,13 +277,17 @@ class HealthKitManager: ObservableObject {
     }
     
     func fetchHeartRateData(for workout: HKWorkout) async throws -> [Double] {
+        try await fetchHeartRateData(from: workout.startDate, to: workout.endDate)
+    }
+
+    func fetchHeartRateData(from startDate: Date, to endDate: Date) async throws -> [Double] {
         let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate)!
         let predicate = HKQuery.predicateForSamples(
-            withStart: workout.startDate,
-            end: workout.endDate,
+            withStart: startDate,
+            end: endDate,
             options: .strictStartDate
         )
-        
+
         return try await withCheckedThrowingContinuation { continuation in
             let query = HKSampleQuery(
                 sampleType: heartRateType,

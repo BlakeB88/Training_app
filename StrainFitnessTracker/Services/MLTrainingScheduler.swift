@@ -94,14 +94,9 @@ class MLTrainingScheduler {
         // Schedule next run
         scheduleNextTraining()
         
-        // Set expiration handler
-        task.expirationHandler = {
-            print("⏰ Background task expired")
-            task.setTaskCompleted(success: false)
-        }
-        
-        // Perform training
-        Task { @MainActor in
+        // Perform training. The task reports completion exactly once, including
+        // when the expiration handler cancels it.
+        let training = Task { @MainActor in
             do {
                 try await trainer.trainModel(force: false)
                 task.setTaskCompleted(success: true)
@@ -113,6 +108,11 @@ class MLTrainingScheduler {
                 print("❌ Background training failed: \(error)")
                 task.setTaskCompleted(success: false)
             }
+        }
+        
+        task.expirationHandler = {
+            print("⏰ Background task expired — cancelling training")
+            training.cancel()
         }
     }
     #endif
@@ -162,8 +162,8 @@ class MLTrainingScheduler {
         content.body = "Your prediction model learned from \(trainer.trainingDataCount) days of data"
         content.sound = .default
         
-        if let accuracy = trainer.modelAccuracy {
-            content.body += " (Accuracy: \(String(format: "%.0f%%", accuracy * 100)))"
+        if let error = trainer.validationMAE {
+            content.body += " (typical error ±\(String(format: "%.0f", error)) pts)"
         }
         
         let request = UNNotificationRequest(

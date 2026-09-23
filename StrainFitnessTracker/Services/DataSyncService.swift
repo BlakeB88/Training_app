@@ -641,9 +641,12 @@ class DataSyncService: ObservableObject {
         let optimalSleep = 8.0
         
         let calendar = Calendar.current
-        let weekAgo = calendar.date(byAdding: .day, value: -7, to: date)!
-        let weekMetrics = (try? repository.fetchDailyMetrics(from: weekAgo, to: date)) ?? []
-        
+        // Previous 6 nights + tonight = a 7-night total. Today's stored row is
+        // excluded so a re-sync doesn't count today's deficit twice.
+        let sixDaysAgo = calendar.date(byAdding: .day, value: -6, to: date)!
+        let weekMetrics = ((try? repository.fetchDailyMetrics(from: sixDaysAgo, to: date)) ?? [])
+            .filter { $0.date.startOfDay < date.startOfDay }
+
         var totalDebt = 0.0
         for dayMetrics in weekMetrics {
             if let sleep = dayMetrics.sleepDuration {

@@ -21,6 +21,7 @@ struct DashboardView: View {
     @ObservedObject private var watchConnectivity = PhoneConnectivityManager.shared
     @State private var activeCutoffPrompt: PendingWorkoutCutoff? = nil
     @State private var selectedDate = Date()
+    @State private var showDatePicker = false
 
     private var todaysSleepActivity: Activity? {
         viewModel.metrics.activities.first { $0.type == .sleep }
@@ -162,73 +163,61 @@ struct DashboardView: View {
 
     // MARK: - Header Section
     private var headerSection: some View {
-        HStack(spacing: 12) {
-            // User initial
-            ZStack {
-                Circle()
-                    .fill(Color.warningOrange)
-                    .frame(width: 36, height: 36)
-                
-                Text("BB")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-            }
-            
-            // Calories
-            HStack(spacing: 4) {
-                Image(systemName: "flame.fill")
-                    .font(.system(size: 14))
-                    .foregroundColor(.warningOrange)
-                
-                Text("\(viewModel.metrics.calories)")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primaryText)
-            }
-            
-            Spacer()
-            
-            // Date navigation
-            HStack(spacing: 16) {
-                Button(action: {
-                    changeSelectedDate(by: -1)
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.secondaryText)
-                }
-
-                Button(action: {
-                    changeSelectedDate(to: Date())
-                }) {
-                    Text("TODAY")
+        ZStack {
+            // Center: date picker — always truly centered
+            Button(action: { showDatePicker.toggle() }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 13))
+                    Text(selectedDateLabel)
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.accentBlue)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.secondaryCardBackground)
-                        .cornerRadius(20)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
                 }
-
-                Button(action: {
-                    changeSelectedDate(by: 1)
-                }) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.secondaryText)
-                }
+                .foregroundColor(.accentBlue)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.secondaryCardBackground)
+                .cornerRadius(20)
             }
-            
-            Spacer()
-            
-            // Watch battery
-            HStack(spacing: 4) {
-                Image(systemName: watchConnectivity.watchIsCharging ? "applewatch.radiowaves.left.and.right" : "applewatch")
-                    .font(.system(size: 14))
-                    .foregroundColor(watchConnectivity.watchBatteryColor)
+            .popover(isPresented: $showDatePicker) {
+                calendarPickerSheet
+                    .presentationDetents([.height(420)])
+                    .presentationDragIndicator(.visible)
+            }
 
-                Text(watchConnectivity.watchBatteryText)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(watchConnectivity.watchBatteryColor)
+            HStack {
+                // Left: avatar + calories
+                HStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.warningOrange)
+                            .frame(width: 36, height: 36)
+                        Text("BB")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                    }
+                    HStack(spacing: 4) {
+                        Image(systemName: "flame.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.warningOrange)
+                        Text("\(viewModel.metrics.calories)")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.primaryText)
+                    }
+                }
+
+                Spacer()
+
+                // Right: watch battery
+                HStack(spacing: 4) {
+                    Image(systemName: watchConnectivity.watchIsCharging ? "applewatch.radiowaves.left.and.right" : "applewatch")
+                        .font(.system(size: 14))
+                        .foregroundColor(watchConnectivity.watchBatteryColor)
+                    Text(watchConnectivity.watchBatteryText)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(watchConnectivity.watchBatteryColor)
+                }
             }
         }
     }
@@ -450,6 +439,48 @@ struct DashboardView: View {
     }
 
     // MARK: - Date Handling
+    private var selectedDateLabel: String {
+        if Calendar.current.isDateInToday(selectedDate) { return "Today" }
+        return selectedDate.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+
+    private var calendarPickerSheet: some View {
+        VStack(spacing: 0) {
+            DatePicker(
+                "",
+                selection: Binding(
+                    get: { selectedDate },
+                    set: {
+                        changeSelectedDate(to: $0)
+                        showDatePicker = false
+                    }
+                ),
+                in: ...Date(),
+                displayedComponents: .date
+            )
+            .datePickerStyle(.graphical)
+            .tint(.accentBlue)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+
+            Divider()
+
+            Button {
+                changeSelectedDate(to: Date())
+                showDatePicker = false
+            } label: {
+                Text("Jump to Today")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.accentBlue)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+        .background(Color.cardBackground)
+    }
+
     private func changeSelectedDate(by days: Int) {
         let newDate = selectedDate.startOfDay.adding(days: days)
         changeSelectedDate(to: newDate)

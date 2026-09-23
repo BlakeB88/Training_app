@@ -37,7 +37,6 @@ struct MLDailyMetrics: Codable, Identifiable {
     // MARK: - NEW: Multi-Night Sleep Patterns
     var sleepDurationLast3Nights: [Double]? // [tonight, -1, -2]
     var avgSleepLast7Days: Double?
-    var sleepDebtLast7Days: Double?
     
     // MARK: - Physiological Features
     var hrvAverage: Double?
@@ -57,6 +56,8 @@ struct MLDailyMetrics: Codable, Identifiable {
     var avgStrainLast7Days: Double?
     var avgStrainLast3Days: Double?
     var cumulativeStrainLast7Days: Double?
+    var avgStrainLast28Days: Double?
+    var acuteChronicStrainRatio: Double? // (7d incl. today) / (28d incl. today)
     
     // MARK: - Stress Features
     var averageStress: Double?
@@ -91,6 +92,13 @@ struct MLDailyMetrics: Codable, Identifiable {
     var avgRHRLast7Days: Double?
     var avgSleepEfficiencyLast7Days: Double?
     var avgStressLast7Days: Double?
+
+    // MARK: - Long Baselines (28-day)
+    // Mirrors the 14-30 day baselines RecoveryCalculator scores HRV/RHR against.
+    var avgHRVLast28Days: Double?
+    var avgRHRLast28Days: Double?
+    var hrvBaselineDeviation: Double? // % from 28-day HRV baseline
+    var rhrBaselineDeviation: Double? // bpm from 28-day RHR baseline
 
     // MARK: - NEW: Recent Trends (3-day)
     var recoveryTrend3Day: Double? // slope of last 3 days
@@ -150,7 +158,6 @@ struct MLDailyMetrics: Codable, Identifiable {
         wakeTimeConsistency: Double? = nil,
         sleepDurationLast3Nights: [Double]? = nil,
         avgSleepLast7Days: Double? = nil,
-        sleepDebtLast7Days: Double? = nil,
         
         // Physiological
         hrvAverage: Double? = nil,
@@ -170,6 +177,8 @@ struct MLDailyMetrics: Codable, Identifiable {
         avgStrainLast7Days: Double? = nil,
         avgStrainLast3Days: Double? = nil,
         cumulativeStrainLast7Days: Double? = nil,
+        avgStrainLast28Days: Double? = nil,
+        acuteChronicStrainRatio: Double? = nil,
         
         // Stress
         averageStress: Double? = nil,
@@ -202,6 +211,12 @@ struct MLDailyMetrics: Codable, Identifiable {
         avgRHRLast7Days: Double? = nil,
         avgSleepEfficiencyLast7Days: Double? = nil,
         avgStressLast7Days: Double? = nil,
+
+        // Long baselines
+        avgHRVLast28Days: Double? = nil,
+        avgRHRLast28Days: Double? = nil,
+        hrvBaselineDeviation: Double? = nil,
+        rhrBaselineDeviation: Double? = nil,
 
         // Trends
         recoveryTrend3Day: Double? = nil,
@@ -239,7 +254,6 @@ struct MLDailyMetrics: Codable, Identifiable {
         self.wakeTimeConsistency = wakeTimeConsistency
         self.sleepDurationLast3Nights = sleepDurationLast3Nights
         self.avgSleepLast7Days = avgSleepLast7Days
-        self.sleepDebtLast7Days = sleepDebtLast7Days
         
         // Physiological
         self.hrvAverage = hrvAverage
@@ -259,6 +273,8 @@ struct MLDailyMetrics: Codable, Identifiable {
         self.avgStrainLast7Days = avgStrainLast7Days
         self.avgStrainLast3Days = avgStrainLast3Days
         self.cumulativeStrainLast7Days = cumulativeStrainLast7Days
+        self.avgStrainLast28Days = avgStrainLast28Days
+        self.acuteChronicStrainRatio = acuteChronicStrainRatio
         
         // Stress
         self.averageStress = averageStress
@@ -292,6 +308,12 @@ struct MLDailyMetrics: Codable, Identifiable {
         self.avgRHRLast7Days = avgRHRLast7Days
         self.avgSleepEfficiencyLast7Days = avgSleepEfficiencyLast7Days
         self.avgStressLast7Days = avgStressLast7Days
+
+        // Long baselines
+        self.avgHRVLast28Days = avgHRVLast28Days
+        self.avgRHRLast28Days = avgRHRLast28Days
+        self.hrvBaselineDeviation = hrvBaselineDeviation
+        self.rhrBaselineDeviation = rhrBaselineDeviation
 
         // Trends
         self.recoveryTrend3Day = recoveryTrend3Day

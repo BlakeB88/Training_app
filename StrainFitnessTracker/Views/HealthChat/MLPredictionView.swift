@@ -216,7 +216,7 @@ private extension RecoveryPredictionCard {
     func confidenceStrip(_ p: RecoveryPrediction) -> some View {
         VStack(alignment: .leading, spacing: 6) {
 
-            Text("Confidence Interval")
+            Text(p.typicalError.map { "Typically within ±\(Int($0.rounded())) pts" } ?? "Prediction accuracy")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -235,9 +235,21 @@ private extension RecoveryPredictionCard {
             }
             .frame(height: 10)
 
-            Text("\(Int(p.confidence * 100))% confidence")
+            Text("\(Int(p.confidence * 100))% of recent predictions landed within ±10 pts")
                 .font(.caption2)
                 .foregroundColor(.secondary)
+
+            if p.usesBaselineOnly {
+                Text("Not enough signal yet to beat your 7-day average, so that's shown instead.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            if p.isProvisional {
+                Label("Provisional — today's strain and stress are still adding up. Check again this evening.", systemImage: "clock")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
         }
     }
 }
