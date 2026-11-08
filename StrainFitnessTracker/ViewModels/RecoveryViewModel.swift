@@ -187,64 +187,14 @@ class RecoveryViewModel: ObservableObject {
         print("🔋 Recalculating recovery for \(selectedDate.formatted())...")
         
         do {
-            // Get baseline metrics from historical data
-            let historicalMetrics = try repository.fetchRecentDailyMetrics(days: 28)
-            var baselineMetrics = calculateBaselinesFromSimpleMetrics(historicalMetrics, forDate: selectedDate)
-            
-            // If no baseline yet, create one with defaults
-            if baselineMetrics == nil && !historicalMetrics.isEmpty {
-                let validMetrics = historicalMetrics.filter { $0.hrvAverage != nil && $0.restingHeartRate != nil }
-                if !validMetrics.isEmpty {
-                    let hrvValues = validMetrics.compactMap { $0.hrvAverage }
-                    let hrvBaseline = hrvValues.reduce(0.0, +) / Double(hrvValues.count)
-                    let rhrValues = validMetrics.compactMap { $0.restingHeartRate }
-                    let rhrBaseline = rhrValues.reduce(0.0, +) / Double(rhrValues.count)
-                    
-                    baselineMetrics = BaselineMetrics(
-                        hrvBaseline: hrvBaseline,
-                        hrvStandardDeviation: 15,
-                        rhrBaseline: rhrBaseline,
-                        rhrStandardDeviation: 5,
-                        acuteStrain: nil,
-                        chronicStrain: nil,
-                        respiratoryRateBaseline: nil,
-                        calculatedDate: selectedDate,
-                        daysOfData: validMetrics.count
-                    )
-                }
-            }
-            
-            // Get yesterday's strain
-            let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: selectedDate)
-            let recentStrain = yesterday.flatMap { try? repository.fetchDailyMetrics(for: $0)?.strain }
-            
-            // Recalculate recovery with all available data
-            let recovery = RecoveryCalculator.calculateRecoveryScore(
-                hrvCurrent: metrics.hrvAverage,
-                hrvBaseline: baselineMetrics?.hrvBaseline ?? (metrics.hrvAverage.map { $0 * 0.95 }),
-                hrvStdDev: baselineMetrics?.hrvStandardDeviation,
-                rhrCurrent: metrics.restingHeartRate,
-                rhrBaseline: baselineMetrics?.rhrBaseline ?? (metrics.restingHeartRate.map { $0 * 1.05 }),
-                rhrStdDev: baselineMetrics?.rhrStandardDeviation,
-                sleepDuration: metrics.sleepDuration ?? 0,
-                recentSleepDurations: metrics.recentSleepDurations ?? [],
-                sleepEfficiency: metrics.sleepEfficiency,
-                sleepConsistency: metrics.sleepConsistency,
-                recentStrain: recentStrain,
-                acuteStrain: baselineMetrics?.acuteStrain,
-                chronicStrain: baselineMetrics?.chronicStrain,
-                respiratoryRate: metrics.respiratoryRate,
-                respiratoryBaseline: baselineMetrics?.respiratoryRateBaseline
-            )
-            
-            let components = RecoveryCalculator.recoveryComponents(
-                hrvCurrent: metrics.hrvAverage,
-                hrvBaseline: baselineMetrics?.hrvBaseline ?? (metrics.hrvAverage.map { $0 * 0.95 }),
-                rhrCurrent: metrics.restingHeartRate,
-                rhrBaseline: baselineMetrics?.rhrBaseline ?? (metrics.restingHeartRate.map { $0 * 1.05 }),
-                sleepDuration: metrics.sleepDuration ?? 0,
-                respiratoryRate: metrics.respiratoryRate
-            )
+            // Same scoring path as sync: baselines from the 28 days before the selected date
+            let day = selectedDate.startOfDay
+            let historyStart = Calendar.current.date(byAdding: .day, value: -RecoveryBaselines.windowDays, to: day)!
+            let history = try repository.fetchDailyMetrics(from: historyStart, to: day)
+            let result = RecoveryCalculator.evaluate(metrics: metrics, history: history)
+            let recovery = result.score
+            let components = result.components
+            let baselineMetrics = result.baselines.asBaselineMetrics(for: day)
             
             // Update metrics
             var updatedMetrics = metrics
@@ -304,36 +254,6 @@ extension RecoveryViewModel {
 // MARK: - Helper Methods
 extension RecoveryViewModel {
     
-    private func calculateBaselinesFromSimpleMetrics(_ metrics: [SimpleDailyMetrics], forDate date: Date) -> BaselineMetrics? {
-        guard !metrics.isEmpty else { return nil }
-        
-        let validMetrics = metrics.filter { $0.hrvAverage != nil && $0.restingHeartRate != nil }
-        guard validMetrics.count >= AppConstants.Baseline.minimumDaysForBaseline else { return nil }
-        
-        let hrvValues = validMetrics.compactMap { $0.hrvAverage }
-        let hrvBaseline = hrvValues.isEmpty ? nil : hrvValues.reduce(0.0, +) / Double(hrvValues.count)
-        let hrvStdDev = hrvValues.isEmpty ? nil : standardDeviation(hrvValues)
-        
-        let rhrValues = validMetrics.compactMap { $0.restingHeartRate }
-        let rhrBaseline = rhrValues.isEmpty ? nil : rhrValues.reduce(0.0, +) / Double(rhrValues.count)
-        let rhrStdDev = rhrValues.isEmpty ? nil : standardDeviation(rhrValues)
-        
-        let recentMetrics = metrics.suffix(7)
-        let acuteStrain = recentMetrics.isEmpty ? nil : recentMetrics.reduce(0.0) { $0 + $1.strain } / Double(recentMetrics.count)
-        let chronicStrain = metrics.isEmpty ? nil : metrics.reduce(0.0) { $0 + $1.strain } / Double(metrics.count)
-        
-        return BaselineMetrics(
-            hrvBaseline: hrvBaseline,
-            hrvStandardDeviation: hrvStdDev,
-            rhrBaseline: rhrBaseline,
-            rhrStandardDeviation: rhrStdDev,
-            acuteStrain: acuteStrain,
-            chronicStrain: chronicStrain,
-            respiratoryRateBaseline: nil,
-            calculatedDate: date,
-            daysOfData: validMetrics.count
-        )
-    }
     
     private func standardDeviation(_ values: [Double]) -> Double {
         guard values.count > 1 else { return 0 }

@@ -38,7 +38,12 @@ class HealthKitManager: ObservableObject {
         HKObjectType.quantityType(forIdentifier: .bodyMass)!,
         HKObjectType.quantityType(forIdentifier: .bodyFatPercentage)!,
         HKObjectType.quantityType(forIdentifier: .leanBodyMass)!,
-        HKObjectType.quantityType(forIdentifier: .height)!
+        HKObjectType.quantityType(forIdentifier: .height)!,
+        HKObjectType.characteristicType(forIdentifier: .dateOfBirth)!, // age for max HR estimate
+        // CNS readiness
+        HKSeriesType.heartbeat(),
+        HKObjectType.quantityType(forIdentifier: .appleSleepingWristTemperature)!,
+        HKObjectType.quantityType(forIdentifier: .heartRateRecoveryOneMinute)!
     ]
     
     private init() {}
@@ -276,6 +281,64 @@ class HealthKitManager: ObservableObject {
         }
     }
     
+    /// Resting HR for a specific day: the mean of that day's samples. Today's value often
+    /// isn't written until later in the day, so today falls back to the most recent sample
+    /// from the previous 36 hours. Past days never borrow another day's value.
+    func fetchRestingHeartRate(for date: Date) async throws -> Double? {
+        let bpm = HKUnit.count().unitDivided(by: .minute())
+        let dayStart = Calendar.current.startOfDay(for: date)
+        let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)!
+
+        let values = try await fetchQuantityValues(.restingHeartRate, unit: bpm, from: dayStart, to: dayEnd)
+        if !values.isEmpty {
+            return values.reduce(0, +) / Double(values.count)
+        }
+
+        guard Calendar.current.isDateInToday(date) else { return nil }
+        let fallbackStart = Calendar.current.date(byAdding: .hour, value: -36, to: dayStart)!
+        return try await fetchQuantityValues(.restingHeartRate, unit: bpm, from: fallbackStart, to: dayStart).last
+    }
+
+    /// Mean respiratory rate between two dates (Apple Watch records it during sleep).
+    func fetchRespiratoryRate(from startDate: Date, to endDate: Date) async throws -> Double? {
+        let values = try await fetchQuantityValues(
+            .respiratoryRate,
+            unit: HKUnit.count().unitDivided(by: .minute()),
+            from: startDate,
+            to: endDate
+        )
+        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    }
+
+    /// Values of a quantity type whose samples start in the range, oldest first.
+    private func fetchQuantityValues(
+        _ identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit,
+        from startDate: Date,
+        to endDate: Date
+    ) async throws -> [Double] {
+        let type = HKQuantityType.quantityType(forIdentifier: identifier)!
+        let predicate = HKQuery.predicateForSamples(withStart: startDate, end: endDate, options: .strictStartDate)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: type,
+                predicate: predicate,
+                limit: HKObjectQueryNoLimit,
+                sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+            ) { _, samples, error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let values = (samples as? [HKQuantitySample])?.map { $0.quantity.doubleValue(for: unit) } ?? []
+                continuation.resume(returning: values)
+            }
+
+            healthStore.execute(query)
+        }
+    }
+
     func fetchHeartRateData(for workout: HKWorkout) async throws -> [Double] {
         try await fetchHeartRateData(from: workout.startDate, to: workout.endDate)
     }
@@ -566,9 +629,33 @@ class HealthKitManager: ObservableObject {
 
     /// Fetch detailed sleep data including time in bed
     func fetchDetailedSleepData(from startDate: Date, to endDate: Date) async throws -> SleepData {
+        let samples = try await fetchSleepSamples(from: startDate, to: endDate)
+        return Self.summarizeSleep(samples)
+    }
+
+    /// The main sleep session that ended on the morning of `date`. Samples from noon the
+    /// day before to 6 PM on `date` are split into sessions at gaps over 90 minutes; the
+    /// session with the most sleep that *started* before noon on `date` wins. That keeps
+    /// afternoon naps and tonight's sleep out of last night's numbers.
+    func fetchMainSleep(for date: Date) async throws -> SleepData {
+        let calendar = Calendar.current
+        let dayStart = calendar.startOfDay(for: date)
+        let windowStart = calendar.date(byAdding: .hour, value: -12, to: dayStart)!
+        let windowEnd = calendar.date(byAdding: .hour, value: 18, to: dayStart)!
+        let latestSessionStart = calendar.date(byAdding: .hour, value: 12, to: dayStart)!
+
+        let samples = try await fetchSleepSamples(from: windowStart, to: windowEnd)
+        let mainSession = Self.splitIntoSessions(samples)
+            .filter { ($0.first?.startDate ?? .distantFuture) < latestSessionStart }
+            .max { Self.asleepDuration(of: $0) < Self.asleepDuration(of: $1) }
+
+        return Self.summarizeSleep(mainSession ?? [])
+    }
+
+    private func fetchSleepSamples(from startDate: Date, to endDate: Date) async throws -> [HKCategorySample] {
         let sleepType = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)!
         let predicate = HKQuery.predicateForSamples(withStart: startDate, end: endDate, options: .strictStartDate)
-        
+
         return try await withCheckedThrowingContinuation { continuation in
             let query = HKSampleQuery(
                 sampleType: sleepType,
@@ -580,91 +667,118 @@ class HealthKitManager: ObservableObject {
                     continuation.resume(throwing: error)
                     return
                 }
-                
-                guard let sleepSamples = samples as? [HKCategorySample], !sleepSamples.isEmpty else {
-                    continuation.resume(returning: SleepData(
-                        totalSleepDuration: 0,
-                        timeInBed: 0,
-                        sleepStart: nil,
-                        sleepEnd: nil,
-                        restorativeSleepDuration: 0,
-                        remSleepDuration: 0,
-                        deepSleepDuration: 0,
-                        coreSleepDuration: 0,
-                        awakeDuration: 0
-                    ))
-                    return
-                }
-                
-                // Calculate time in bed (from first to last sample)
-                let firstSample = sleepSamples.min(by: { $0.startDate < $1.startDate })!
-                let lastSample = sleepSamples.max(by: { $0.endDate < $1.endDate })!
-                let timeInBed = lastSample.endDate.timeIntervalSince(firstSample.startDate)
-                
-                // Calculate sleep durations by stage
-                var totalSleep: TimeInterval = 0
-                var remSleep: TimeInterval = 0
-                var deepSleep: TimeInterval = 0
-                var coreSleep: TimeInterval = 0
-                var awakeDuration: TimeInterval = 0
-                
-                for sample in sleepSamples {
-                    let duration = sample.endDate.timeIntervalSince(sample.startDate)
-                    
-                    switch sample.value {
-                    case HKCategoryValueSleepAnalysis.asleepREM.rawValue:
-                        remSleep += duration
-                        totalSleep += duration
-                        
-                    case HKCategoryValueSleepAnalysis.asleepDeep.rawValue:
-                        deepSleep += duration
-                        totalSleep += duration
-                        
-                    case HKCategoryValueSleepAnalysis.asleepCore.rawValue:
-                        coreSleep += duration
-                        totalSleep += duration
-                        
-                    case HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue:
-                        totalSleep += duration
-                        
-                    case HKCategoryValueSleepAnalysis.awake.rawValue:
-                        awakeDuration += duration
-                        
-                    default:
-                        break
-                    }
-                }
-                
-                // Restorative sleep = REM + Deep sleep
-                let restorativeSleep = remSleep + deepSleep
-                
-                let sleepData = SleepData(
-                    totalSleepDuration: totalSleep,
-                    timeInBed: timeInBed,
-                    sleepStart: firstSample.startDate,
-                    sleepEnd: lastSample.endDate,
-                    restorativeSleepDuration: restorativeSleep,
-                    remSleepDuration: remSleep,
-                    deepSleepDuration: deepSleep,
-                    coreSleepDuration: coreSleep,
-                    awakeDuration: awakeDuration
-                )
-                
-                continuation.resume(returning: sleepData)
+                continuation.resume(returning: (samples as? [HKCategorySample]) ?? [])
             }
-            
+
             healthStore.execute(query)
         }
     }
 
+    private static let asleepValues: Set<Int> = [
+        HKCategoryValueSleepAnalysis.asleepREM.rawValue,
+        HKCategoryValueSleepAnalysis.asleepDeep.rawValue,
+        HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+        HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue
+    ]
+
+    private static let stagedValues: Set<Int> = [
+        HKCategoryValueSleepAnalysis.asleepREM.rawValue,
+        HKCategoryValueSleepAnalysis.asleepDeep.rawValue,
+        HKCategoryValueSleepAnalysis.asleepCore.rawValue
+    ]
+
+    /// Groups start-sorted samples into sessions separated by gaps of more than 90 minutes.
+    private static func splitIntoSessions(_ samples: [HKCategorySample]) -> [[HKCategorySample]] {
+        let maximumGap: TimeInterval = 90 * 60
+        var sessions: [[HKCategorySample]] = []
+        var current: [HKCategorySample] = []
+        var currentEnd = Date.distantPast
+
+        for sample in samples.sorted(by: { $0.startDate < $1.startDate }) {
+            if !current.isEmpty && sample.startDate.timeIntervalSince(currentEnd) > maximumGap {
+                sessions.append(current)
+                current = []
+            }
+            current.append(sample)
+            currentEnd = max(currentEnd, sample.endDate)
+        }
+        if !current.isEmpty { sessions.append(current) }
+        return sessions
+    }
+
+    private static func asleepDuration(of samples: [HKCategorySample]) -> TimeInterval {
+        mergedDuration(samples.filter { asleepValues.contains($0.value) })
+    }
+
+    /// Total time covered by the samples, counting overlapping stretches once.
+    private static func mergedDuration(_ samples: [HKCategorySample]) -> TimeInterval {
+        var total: TimeInterval = 0
+        var runStart: Date?
+        var runEnd = Date.distantPast
+        for sample in samples.sorted(by: { $0.startDate < $1.startDate }) {
+            if let start = runStart, sample.startDate <= runEnd {
+                runEnd = max(runEnd, sample.endDate)
+                runStart = start
+            } else {
+                if let start = runStart { total += runEnd.timeIntervalSince(start) }
+                runStart = sample.startDate
+                runEnd = sample.endDate
+            }
+        }
+        if let start = runStart { total += runEnd.timeIntervalSince(start) }
+        return total
+    }
+
+    /// Summarizes one night using a single source. When a Watch, the iPhone and a
+    /// third-party app all write sleep, their samples overlap and summing them
+    /// double-counts. Prefer the source with sleep stages, then the one with the most sleep.
+    private static func summarizeSleep(_ samples: [HKCategorySample]) -> SleepData {
+        let bySource = Dictionary(grouping: samples) { $0.sourceRevision.source.bundleIdentifier }
+        let primary = bySource.values.max { lhs, rhs in
+            let lhsStaged = lhs.contains { stagedValues.contains($0.value) }
+            let rhsStaged = rhs.contains { stagedValues.contains($0.value) }
+            if lhsStaged != rhsStaged { return !lhsStaged }
+            return asleepDuration(of: lhs) < asleepDuration(of: rhs)
+        } ?? []
+
+        guard let firstSample = primary.min(by: { $0.startDate < $1.startDate }),
+              let lastSample = primary.max(by: { $0.endDate < $1.endDate }) else {
+            return SleepData(
+                totalSleepDuration: 0,
+                timeInBed: 0,
+                sleepStart: nil,
+                sleepEnd: nil,
+                restorativeSleepDuration: 0,
+                remSleepDuration: 0,
+                deepSleepDuration: 0,
+                coreSleepDuration: 0,
+                awakeDuration: 0
+            )
+        }
+
+        func duration(_ value: HKCategoryValueSleepAnalysis) -> TimeInterval {
+            mergedDuration(primary.filter { $0.value == value.rawValue })
+        }
+
+        let remSleep = duration(.asleepREM)
+        let deepSleep = duration(.asleepDeep)
+
+        return SleepData(
+            totalSleepDuration: asleepDuration(of: primary),
+            timeInBed: lastSample.endDate.timeIntervalSince(firstSample.startDate),
+            sleepStart: firstSample.startDate,
+            sleepEnd: lastSample.endDate,
+            restorativeSleepDuration: remSleep + deepSleep, // Restorative = REM + Deep
+            remSleepDuration: remSleep,
+            deepSleepDuration: deepSleep,
+            coreSleepDuration: duration(.asleepCore),
+            awakeDuration: duration(.awake)
+        )
+    }
+
     /// Fetch last night's detailed sleep data
     func fetchLastNightDetailedSleep() async throws -> SleepData {
-        let calendar = Calendar.current
-        let now = Date()
-        let startOfToday = calendar.startOfDay(for: now)
-        let yesterdayEvening = calendar.date(byAdding: .hour, value: -12, to: startOfToday)!
-        
-        return try await fetchDetailedSleepData(from: yesterdayEvening, to: now)
+        try await fetchMainSleep(for: Date())
     }
 
     // MARK: - Sleep Data Model

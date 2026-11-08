@@ -35,12 +35,15 @@ class PhoneConnectivityManager: NSObject, ObservableObject {
             return
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "metric_recovery":   recovery,
             "metric_strainRaw":  strainRaw,
             "metric_sleepScore": Int(sleepScore.rounded()),
             "metric_rank":       rank
         ]
+        if let cns = Self.todayCNSScore() {
+            payload["metric_cns"] = cns
+        }
 
         // updateApplicationContext delivers even when Watch isn't reachable
         do {
@@ -56,6 +59,22 @@ class PhoneConnectivityManager: NSObject, ObservableObject {
                 print("⌚️ sendMessage failed: \(err)")
             })
         }
+    }
+
+    /// Pushes an updated CNS score on its own, e.g. right after a watch check is scored.
+    func sendCNSToWatch(_ score: Double) {
+        guard WCSession.default.activationState == .activated else { return }
+        var context = WCSession.default.applicationContext
+        context["metric_cns"] = score
+        try? WCSession.default.updateApplicationContext(context)
+        if WCSession.default.isReachable {
+            WCSession.default.sendMessage(["metric_cns": score], replyHandler: nil, errorHandler: nil)
+        }
+    }
+
+    /// Today's CNS score, or nil when today isn't scored yet.
+    static func todayCNSScore() -> Double? {
+        CNSStore.shared.record(for: Date())?.score
     }
 
     // MARK: - Helpers
@@ -132,14 +151,25 @@ extension PhoneConnectivityManager: WCSessionDelegate {
             let sleepScore = DataSharingManager.shared.getSleepScore() ?? 0
             let rank       = DataSharingManager.shared.getRank()       ?? "E"
 
-            let response: [String: Any] = [
+            var response: [String: Any] = [
                 "metric_recovery":   recovery,
                 "metric_strainRaw":  strainRaw,
                 "metric_sleepScore": sleepScore,
                 "metric_rank":       rank
             ]
+            if let cns = Self.todayCNSScore() {
+                response["metric_cns"] = cns
+            }
             print("⌚️ Replying to Watch metrics request — R:\(Int(recovery))% S:\(String(format:"%.1f",strainRaw)) rank:\(rank)")
             replyHandler(response)
+        }
+    }
+
+    // Queued transfer — the watch sends CNS morning checks this way so none are lost
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let check = CNSWatchCheck(payload: userInfo) else { return }
+        Task { @MainActor in
+            DataSyncService.shared.applyWatchCNSCheck(check)
         }
     }
 

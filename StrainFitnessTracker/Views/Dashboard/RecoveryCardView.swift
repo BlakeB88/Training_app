@@ -267,13 +267,12 @@ struct RecoveryCardView: View {
         }
     }
 
+    /// Components share the recovery score's scale (typical = 60), so they use its zones.
     private func scoreColor(_ score: Double) -> Color {
         switch score {
-        case 80...:
+        case AppConstants.Recovery.excellentMin...:
             return .green
-        case 60..<80:
-            return .blue
-        case 40..<60:
+        case AppConstants.Recovery.fairMin..<AppConstants.Recovery.excellentMin:
             return .yellow
         default:
             return .red

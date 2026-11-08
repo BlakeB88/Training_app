@@ -13,6 +13,7 @@ struct MainTabView: View {
     enum Tab {
         case home
         case hunter
+        case cns
         case health
         case stress
         case more
@@ -27,6 +28,8 @@ struct MainTabView: View {
                     DashboardView(switchToStress: { selectedTab = .stress })
                 case .hunter:
                     HunterStatsView()
+                case .cns:
+                    CNSReadinessView()
                 case .health:
                     #if canImport(CreateML)
                     MLPredictionView()
@@ -57,6 +60,14 @@ struct MainTabView: View {
                     isSelected: selectedTab == .hunter
                 ) {
                     selectedTab = .hunter
+                }
+
+                TabBarButton(
+                    icon: "bolt.fill",
+                    label: "CNS",
+                    isSelected: selectedTab == .cns
+                ) {
+                    selectedTab = .cns
                 }
 
                 TabBarButton(

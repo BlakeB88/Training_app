@@ -745,6 +745,8 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = StrainFitnessTrackerWatch;
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Fit Tracker reads your heart rate during the CNS morning check.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Fit Tracker runs a short heart rate session during the CNS morning check. It is discarded and not saved as a workout.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.blake.StrainFitnessTracker;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -780,6 +782,8 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = StrainFitnessTrackerWatch;
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Fit Tracker reads your heart rate during the CNS morning check.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Fit Tracker runs a short heart rate session during the CNS morning check. It is discarded and not saved as a workout.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.blake.StrainFitnessTracker;
 				LD_RUNPATH_SEARCH_PATHS = (

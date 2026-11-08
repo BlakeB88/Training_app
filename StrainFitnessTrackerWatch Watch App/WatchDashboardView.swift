@@ -5,6 +5,8 @@ struct WatchDashboardView: View {
     @State private var metrics: MetricsSnapshot?
     @State private var isLoading = true
     @State private var debugInfo: String = ""
+    @State private var cnsScore: Int?
+    @State private var showCNSCheck = false
 
     // 5-minute fallback timer
     private let refreshTimer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
@@ -60,6 +62,27 @@ struct WatchDashboardView: View {
                             color: .purple
                         )
                         
+                        // CNS readiness
+                        if let cns = cnsScore {
+                            WatchMetricCard(
+                                title: "CNS Readiness",
+                                value: cns,
+                                icon: "bolt.circle.fill",
+                                color: .yellow
+                            )
+                        }
+
+                        Button {
+                            showCNSCheck = true
+                        } label: {
+                            Label(
+                                CNSCheckView.checkedToday ? "Redo CNS Check" : "Morning CNS Check",
+                                systemImage: "hand.tap.fill"
+                            )
+                            .font(.caption)
+                        }
+                        .tint(.yellow)
+
                         // Exertion (if available)
                         if let exertion = metrics.exertionPercentage {
                             WatchMetricCard(
@@ -147,6 +170,9 @@ struct WatchDashboardView: View {
             .padding()
         }
         .navigationTitle("Metrics")
+        .sheet(isPresented: $showCNSCheck) {
+            NavigationStack { CNSCheckView() }
+        }
         .onAppear {
             print("⌚️ [Watch] View appeared")
             loadMetrics()
@@ -185,7 +211,16 @@ struct WatchDashboardView: View {
         let recovery = sharedDefaults.double(forKey: "shared_recovery")
         let strain = sharedDefaults.double(forKey: "shared_strain")
         let lastUpdate = sharedDefaults.object(forKey: "shared_last_update") as? Date
-        
+
+        // CNS score is only shown on the day it was scored
+        if let cnsDate = sharedDefaults.object(forKey: "shared_cns_date") as? Date,
+           Calendar.current.isDateInToday(cnsDate),
+           sharedDefaults.object(forKey: "shared_cns") != nil {
+            cnsScore = Int(sharedDefaults.double(forKey: "shared_cns").rounded())
+        } else {
+            cnsScore = nil
+        }
+
         print("📊 [Watch] Read values: R=\(recovery) S=\(strain)")
         debugInfo += "R=\(Int(recovery)) S=\(Int(strain))\n"
         

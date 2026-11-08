@@ -57,6 +57,7 @@ class OnDeviceMLTrainer: ObservableObject {
     private let provisionalCutoffHour = 20
 
     private var cachedModel: (version: Int, model: MLModel)?
+    private var inFlightTraining: Task<Void, Error>?
 
     // MARK: - Feature Schema
 
@@ -160,14 +161,33 @@ class OnDeviceMLTrainer: ObservableObject {
 
     /// Train or retrain the model with all available data. Data collection runs on the
     /// main actor (Core Data view context); fitting and compiling run on a background task.
+    /// Overlapping calls (several lifecycle hooks fire on launch) join the run in progress
+    /// rather than starting a second one that races on the same model files.
     func trainModel(force: Bool = false) async throws {
-        print("🤖 Starting model training...")
+        if let inFlightTraining {
+            print("⏳ Training already in progress — joining it")
+            return try await inFlightTraining.value
+        }
 
         // Check if we should train today
         guard force || shouldTrainToday() else {
             print("⏭️  Skipping training - already trained today")
             return
         }
+
+        let training = Task { try await performTraining() }
+        inFlightTraining = training
+        defer { inFlightTraining = nil }
+
+        try await withTaskCancellationHandler {
+            try await training.value
+        } onCancel: {
+            training.cancel()
+        }
+    }
+
+    private func performTraining() async throws {
+        print("🤖 Starting model training...")
 
         isTraining = true
         trainingProgress = 0.0
@@ -480,8 +500,9 @@ class OnDeviceMLTrainer: ObservableObject {
             throw MLTrainingError.modelNotFound
         }
 
-        // 2. Get today's features
-        let todayFeatures = try await featureService.generateMLMetrics(for: Date())
+        // 2. Get today's features. The model doesn't use nutrition, so skip those
+        //    7 HealthKit queries.
+        let todayFeatures = try await featureService.generateMLMetrics(for: Date(), includeNutrition: false)
         guard let baseline = Self.recoveryBaseline(for: todayFeatures) else {
             throw MLTrainingError.missingRecoveryBaseline
         }
@@ -909,23 +930,18 @@ struct RecoveryPrediction: Codable {
     let drivers: [RecoveryDriver]
 
     var recoveryLevel: String {
-        switch predictedRecovery {
-        case 85...100: return "Excellent"
-        case 70..<85: return "Good"
-        case 50..<70: return "Fair"
-        default: return "Poor"
-        }
+        RecoveryLevel.from(score: predictedRecovery).rawValue
     }
 
     var recommendation: String {
-        switch predictedRecovery {
-        case 85...100:
+        switch RecoveryLevel.from(score: predictedRecovery) {
+        case .excellent:
             return "You're ready to push hard! Great day for high-intensity training."
-        case 70..<85:
+        case .good:
             return "Good recovery. Moderate to hard training recommended."
-        case 50..<70:
+        case .fair:
             return "Fair recovery. Consider moderate intensity or skill work."
-        default:
+        case .poor:
             return "Low recovery predicted. Rest day or active recovery recommended."
         }
     }

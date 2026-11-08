@@ -115,7 +115,7 @@ extension WatchConnectivityManager: WCSessionDelegate {
         print("⌚️ [Watch] applyMetrics called with keys: \(dict.keys.sorted())")
 
         // Only process if the dictionary contains metric keys
-        guard dict["metric_recovery"] != nil || dict["metric_strainRaw"] != nil else {
+        guard dict["metric_recovery"] != nil || dict["metric_strainRaw"] != nil || dict["metric_cns"] != nil else {
             print("⌚️ [Watch] No metric keys found — ignoring")
             return
         }
@@ -137,6 +137,10 @@ extension WatchConnectivityManager: WCSessionDelegate {
         }
         if let sleepScore = dict["metric_sleepScore"] as? Int {
             defaults.set(sleepScore, forKey: "shared_sleep_score")
+        }
+        if let cns = dict["metric_cns"] as? Double {
+            defaults.set(cns, forKey: "shared_cns")
+            defaults.set(Date(), forKey: "shared_cns_date")
         }
         if let rank = dict["metric_rank"] as? String {
             defaults.set(rank, forKey: "shared_rank")

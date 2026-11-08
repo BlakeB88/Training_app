@@ -153,7 +153,9 @@ class DashboardViewModel: ObservableObject {
             // First ever launch — pull 28 days so the baseline calculator has
             // enough HRV + RHR history to work with immediately.
             print("📅 First launch — performing 28-day historical backfill for baseline...")
-            await dataSyncService.fullSync(days: 28, forceRefresh: true)
+            if await dataSyncService.fullSync(days: 28, forceRefresh: true) {
+                dataSyncService.markRecoveryHistoryCurrent()
+            }
             await loadFromRepository()
         } else if needsBaselineBackfill() {
             // App has been used before but HRV/RHR baselines still aren't established
@@ -171,6 +173,23 @@ class DashboardViewModel: ObservableObject {
         }
 
         isLoading = false
+
+        // Recovery/strain algorithm changed — rescore stored history in the background
+        // (today is already fresh above), then retrain the prediction model on it.
+        #if DEBUG
+        dataSyncService.logRecoveryDiagnostics()
+        #endif
+
+        Task { await dataSyncService.backfillCNSHistoryIfNeeded() }
+
+        if dataSyncService.needsRecoveryHistoryRebuild {
+            Task {
+                guard await dataSyncService.rebuildRecoveryHistoryIfNeeded() else { return }
+                #if canImport(CreateML)
+                try? await OnDeviceMLTrainer.shared.trainModel(force: true)
+                #endif
+            }
+        }
     }
     
     /// Refresh all dashboard data (triggers HealthKit sync)
@@ -347,12 +366,13 @@ class DashboardViewModel: ObservableObject {
         // BaselineMetrics is intentionally never persisted to CoreData (no schema field for it).
         // Recompute it fresh from the stored per-day HRV + RHR rows on every load.
         // This is cheap — it's just an average over in-memory CoreData records.
-        let baselineStart = Calendar.current.date(byAdding: .day, value: -27, to: normalizedDate)!
+        // Same baselines the recovery score used: the 28 days before this date.
+        let baselineStart = Calendar.current.date(byAdding: .day, value: -RecoveryBaselines.windowDays, to: normalizedDate)!
         let historicalForBaseline = (try? repository.fetchDailyMetrics(from: baselineStart, to: normalizedDate)) ?? []
-        simpleDailyMetrics.baselineMetrics = HRVOutlierFilter.calculateBaselinesWithFiltering(
-            from: historicalForBaseline,
-            forDate: normalizedDate
-        )
+        let baselines = RecoveryBaselines.from(history: historicalForBaseline, before: normalizedDate)
+        simpleDailyMetrics.baselineMetrics = baselines.lnHRVMean == nil && baselines.rhrMean == nil
+            ? nil
+            : baselines.asBaselineMetrics(for: normalizedDate)
         if let b = simpleDailyMetrics.baselineMetrics {
             print("  ✅ Baseline recomputed: HRV=\(String(format: "%.1f", b.hrvBaseline ?? 0)) ms, RHR=\(String(format: "%.1f", b.rhrBaseline ?? 0)) bpm (\(b.daysOfData) days)")
         } else {
@@ -570,40 +590,7 @@ class DashboardViewModel: ObservableObject {
 
     /// Improved sleep score calculation using multiple factors
     private func calculateSleepScore(_ metrics: SimpleDailyMetrics) -> Double {
-        guard let duration = metrics.sleepDuration else { return 0 }
-        
-        var score = 0.0
-        let weights: [String: Double] = [
-            "duration": 0.4,
-            "efficiency": 0.3,
-            "restorative": 0.2,
-            "consistency": 0.1
-        ]
-        
-        // Duration score (optimal: 7-9 hours)
-        let durationScore: Double
-        if duration >= 7 && duration <= 9 {
-            durationScore = 100
-        } else if duration < 7 {
-            durationScore = max(0, (duration / 7.0) * 100)
-        } else {
-            durationScore = max(60, 100 - ((duration - 9) * 10))
-        }
-        score += durationScore * weights["duration"]!
-        
-        // Efficiency score
-        let efficiencyScore = metrics.sleepEfficiency ?? 70
-        score += efficiencyScore * weights["efficiency"]!
-        
-        // Restorative sleep score
-        let restorativeScore = min(100, (metrics.restorativeSleepPercentage ?? 25) * 2.5)
-        score += restorativeScore * weights["restorative"]!
-        
-        // Consistency score
-        let consistencyScore = metrics.sleepConsistency ?? 50
-        score += consistencyScore * weights["consistency"]!
-        
-        return min(100, max(0, score))
+        SleepScoreCalculator.score(for: metrics)
     }
 
     /// Returns (inRange, total) where `total` only includes metrics that can actually be

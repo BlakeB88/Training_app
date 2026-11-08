@@ -52,7 +52,16 @@ struct HealthKitTypes {
         if let respiratoryRate = HKObjectType.quantityType(forIdentifier: .respiratoryRate) {
             types.insert(respiratoryRate)
         }
-        
+
+        // CNS readiness
+        types.insert(HKSeriesType.heartbeat())
+        if let wristTemperature = HKObjectType.quantityType(forIdentifier: .appleSleepingWristTemperature) {
+            types.insert(wristTemperature)
+        }
+        if let heartRateRecovery = HKObjectType.quantityType(forIdentifier: .heartRateRecoveryOneMinute) {
+            types.insert(heartRateRecovery)
+        }
+
         return types
     }()
     

@@ -118,7 +118,6 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "DA390EBF2EA6897F0053EB2F"
             BuildableName = "StrainComplicationExtensionExtension.appex"
-            BlueprintName = "StrainComplicationExtensionExtension"
             ReferencedContainer = "container:StrainFitnessTracker.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

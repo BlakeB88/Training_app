@@ -20,6 +20,7 @@ struct SleepDetailView: View {
     @State private var isLoadingDetails = true
     @State private var selectedTime: Date?
     @State private var weekSleepData: [SleepWeekEntry] = []
+    @State private var sleepConsistency: Double?
 
     private let repository = MetricsRepository()
 
@@ -80,6 +81,8 @@ struct SleepDetailView: View {
             }
         }
         .task {
+            // Consistency isn't part of the HealthKit sleep data; it's stored per day
+            sleepConsistency = (try? repository.fetchDailyMetrics(for: sleepEnd))?.sleepConsistency
             loadWeekSleepData()
             await loadSleepDetails()
         }
@@ -492,14 +495,22 @@ struct SleepDetailView: View {
     }
     
     // MARK: - Sleep Quality Badge
+    /// Same score and bands as the dashboard's sleep ring.
     private var sleepQualityBadge: some View {
-        let (text, color): (String, Color) = {
-            switch sleepDuration {
-            case 7...9: return ("Optimal", Color(red: 0.2, green: 0.8, blue: 0.2))
-            case 6..<7, 9..<10: return ("Good", Color(red: 0.95, green: 0.7, blue: 0))
-            default: return ("Poor", Color(red: 1.0, green: 0.2, blue: 0.2))
+        let score = SleepScoreCalculator.score(
+            durationHours: sleepDuration,
+            efficiency: sleepData?.sleepEfficiency,
+            restorativePercentage: sleepData?.restorativeSleepPercentage,
+            consistency: sleepConsistency
+        )
+        let color: Color = {
+            switch score {
+            case SleepScoreCalculator.optimalMin...: return Color(red: 0.2, green: 0.8, blue: 0.2)
+            case SleepScoreCalculator.goodMin..<SleepScoreCalculator.optimalMin: return Color(red: 0.95, green: 0.7, blue: 0)
+            default: return Color(red: 1.0, green: 0.2, blue: 0.2)
             }
         }()
+        let text = "\(SleepScoreCalculator.label(for: score)) · \(Int(score.rounded()))"
         
         return Text(text)
             .font(.system(size: 13, weight: .bold))

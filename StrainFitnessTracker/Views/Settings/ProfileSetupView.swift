@@ -5,7 +5,9 @@ struct ProfileSetupView: View {
     @AppStorage("userWeight") private var userWeight: Double = 70.0
     @AppStorage("userHeight") private var userHeight: Double = 170.0
     @AppStorage("userGender") private var userGender: String = "Male"
-    @AppStorage("maxHeartRate") private var maxHeartRate: Int = 190
+    @AppStorage(HeartRateProfileService.maxHeartRateKey) private var maxHeartRate: Int = 190
+    @AppStorage(HeartRateProfileService.automaticMaxHeartRateKey) private var automaticMaxHR: Bool = true
+    @State private var maxHRSource: String = ""
     @AppStorage("restingHeartRate") private var restingHeartRate: Int = 60
     
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +19,7 @@ struct ProfileSetupView: View {
             // Basic Info
             Section {
                 Stepper("Age: \(userAge)", value: $userAge, in: 13...100)
+                    .onChange(of: userAge) { refreshMaxHR() }
                 
                 Picker("Gender", selection: $userGender) {
                     ForEach(genders, id: \.self) { gender in
@@ -56,18 +59,27 @@ struct ProfileSetupView: View {
             
             // Heart Rate Zones
             Section {
-                Stepper("Max HR: \(maxHeartRate) bpm", value: $maxHeartRate, in: 150...220)
+                Toggle("Automatic Max HR", isOn: $automaticMaxHR)
+                    .onChange(of: automaticMaxHR) { refreshMaxHR() }
+                
+                if automaticMaxHR {
+                    LabeledContent("Max HR", value: "\(maxHeartRate) bpm")
+                } else {
+                    Stepper("Max HR: \(maxHeartRate) bpm", value: $maxHeartRate, in: 150...220)
+                    
+                    Button("Estimate from Age") {
+                        maxHeartRate = Int((208 - 0.7 * Double(userAge)).rounded())
+                    }
+                    .foregroundColor(.blue)
+                }
                 
                 Stepper("Resting HR: \(restingHeartRate) bpm", value: $restingHeartRate, in: 40...100)
-                
-                Button("Calculate from Age") {
-                    maxHeartRate = 220 - userAge
-                }
-                .foregroundColor(.blue)
             } header: {
                 Text("Heart Rate Zones")
             } footer: {
-                Text("Max HR is used to calculate strain. Default formula: 220 - age.")
+                Text(automaticMaxHR
+                     ? "Max HR is used to calculate strain. \(maxHRSource)"
+                     : "Max HR is used to calculate strain. Set it from a max-effort test if you have one.")
             }
             
             // Calculated Zones
@@ -81,6 +93,7 @@ struct ProfileSetupView: View {
                 Text("Your Heart Rate Zones")
             }
         }
+        .onAppear { refreshMaxHR() }
         .navigationTitle("Profile Setup")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -90,6 +103,22 @@ struct ProfileSetupView: View {
                 }
             }
         }
+    }
+    
+    private func refreshMaxHR() {
+        let service = HeartRateProfileService.shared
+        service.refreshIfNeeded(force: true)
+        let estimate = service.automaticEstimate()
+        var parts: [String] = []
+        if let ageBased = estimate.ageBased {
+            parts.append("Age estimate \(Int(ageBased.rounded())) bpm (208 − 0.7 × age)")
+        }
+        if let peak = estimate.observedPeak {
+            parts.append("highest workout reading \(Int(peak.rounded())) bpm")
+        }
+        maxHRSource = parts.isEmpty
+            ? "Using a default until your age or workouts are available."
+            : "Uses the higher of: " + parts.joined(separator: ", ") + "."
     }
     
     // Heart rate zone calculations

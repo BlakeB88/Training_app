@@ -30,17 +30,19 @@ struct AppConstants {
         static let minValue: Double = 0.0
         static let maxValue: Double = 100.0
         
-        // Component weights
-        static let hrvWeight: Double = 0.40
+        // Component weights (mirror RecoveryCalculator)
+        static let hrvWeight: Double = 0.35
         static let restingHRWeight: Double = 0.30
-        static let sleepWeight: Double = 0.20
-        static let respiratoryRateWeight: Double = 0.10
+        static let sleepWeight: Double = 0.25
+        static let respiratoryRateWeight: Double = 0.05
+        static let trainingLoadWeight: Double = 0.05
         
-        // Recovery level thresholds
-        static let excellentMin: Double = 85.0
-        static let goodMin: Double = 70.0
-        static let fairMin: Double = 50.0
-        // 0-49 is Poor
+        // Recovery level thresholds — aligned with the green/yellow/red zones
+        // (green >= 67, yellow 34-66, red < 34) used by every recovery color.
+        static let excellentMin: Double = 67.0 // green
+        static let goodMin: Double = 50.0      // upper yellow
+        static let fairMin: Double = 34.0      // lower yellow
+        // 0-33 is Poor (red)
         
         // Sleep targets
         static let optimalSleepHours: Double = 8.0

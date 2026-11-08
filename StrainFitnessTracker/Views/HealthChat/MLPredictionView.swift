@@ -200,9 +200,8 @@ private extension RecoveryPredictionCard {
 
     func recoveryColor(_ value: Double) -> Color {
         switch value {
-        case 85...100: return .green
-        case 70..<85: return .blue
-        case 50..<70: return .orange
+        case AppConstants.Recovery.excellentMin...: return .green
+        case AppConstants.Recovery.fairMin..<AppConstants.Recovery.excellentMin: return .yellow
         default: return .red
         }
     }

@@ -106,7 +106,6 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "DA390E8F2EA688F50053EB2F"
             BuildableName = "StrainFitnessTrackerWatch Watch App.app"
-            BlueprintName = "StrainFitnessTrackerWatch Watch App"
             ReferencedContainer = "container:StrainFitnessTracker.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -123,7 +122,6 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "DA390E8F2EA688F50053EB2F"
             BuildableName = "StrainFitnessTrackerWatch Watch App.app"
-            BlueprintName = "StrainFitnessTrackerWatch Watch App"
             ReferencedContainer = "container:StrainFitnessTracker.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

@@ -405,3 +405,161 @@ struct StrainFitnessTrackerTests {
         )
     }
 }
+
+// MARK: - CNS Readiness
+
+struct CNSReadinessTests {
+    private let calendar = Calendar.current
+    private let today = Date().startOfDay
+
+    // Deterministic wobble so baselines have a realistic spread
+    private func wobble(_ i: Int) -> Double { [0.0, 1.0, -1.0, 0.5, -0.5, 1.5, -1.5][i % 7] }
+
+    private func day(_ offset: Int) -> Date { calendar.date(byAdding: .day, value: -offset, to: today)! }
+
+    /// 35 prior days of steady data, no workouts.
+    private func makeHistory() -> (history: [SimpleDailyMetrics], records: [Date: CNSDayRecord]) {
+        var history: [SimpleDailyMetrics] = []
+        var records: [Date: CNSDayRecord] = [:]
+        for offset in 1...35 {
+            let date = day(offset)
+            history.append(SimpleDailyMetrics(
+                date: date,
+                sleepDuration: 7.5 + wobble(offset) * 0.2,
+                hrvAverage: 60 + wobble(offset) * 4,
+                restingHeartRate: 55 + wobble(offset)
+            ))
+            var record = CNSDayRecord(date: date)
+            record.rmssd = 50 + wobble(offset) * 4
+            record.deepSleepHours = 1.2 + wobble(offset) * 0.1
+            records[date] = record
+        }
+        return (history, records)
+    }
+
+    private func evaluate(
+        today metrics: SimpleDailyMetrics,
+        todayRecord: CNSDayRecord?,
+        history: [SimpleDailyMetrics],
+        records: [Date: CNSDayRecord]
+    ) -> CNSResult {
+        var allRecords = records
+        if let todayRecord { allRecords[today] = todayRecord }
+        return CNSReadinessCalculator.evaluate(
+            metrics: metrics,
+            history: history + [metrics],
+            records: allRecords,
+            watchChecks: [],
+            maxHeartRate: 190
+        )
+    }
+
+    @Test func rmssdOfSteadyAlternatingBeats() {
+        // Intervals alternate 1.00 s / 1.05 s, so every successive difference is 50 ms
+        var time = 0.0
+        var beats: [CNSMath.Beat] = []
+        for i in 0..<60 {
+            beats.append(CNSMath.Beat(time: time, precededByGap: false))
+            time += i % 2 == 0 ? 1.0 : 1.05
+        }
+        let value = CNSMath.rmssd(beats: beats)
+        #expect(value != nil)
+        #expect(abs((value ?? 0) - 50) < 0.5)
+    }
+
+    @Test func rmssdIgnoresGapsAndArtifacts() {
+        var time = 0.0
+        var beats: [CNSMath.Beat] = []
+        for i in 0..<60 {
+            // A missed-beat gap and one ectopic beat in the middle
+            let gap = i == 30
+            beats.append(CNSMath.Beat(time: time, precededByGap: gap))
+            time += i == 20 ? 0.5 : (i % 2 == 0 ? 1.0 : 1.05)
+        }
+        let value = CNSMath.rmssd(beats: beats)
+        #expect(abs((value ?? 0) - 50) < 0.5)
+    }
+
+    @Test func rmssdNeedsEnoughBeats() {
+        let beats = (0..<10).map { CNSMath.Beat(time: Double($0), precededByGap: false) }
+        #expect(CNSMath.rmssd(beats: beats) == nil)
+    }
+
+    @Test func typicalDayScoresAroundSixty() {
+        let (history, records) = makeHistory()
+        let metrics = SimpleDailyMetrics(date: today, sleepDuration: 7.5, hrvAverage: 60, restingHeartRate: 55)
+        var record = CNSDayRecord(date: today)
+        record.rmssd = 50
+        record.deepSleepHours = 1.2
+
+        let result = evaluate(today: metrics, todayRecord: record, history: history, records: records)
+
+        #expect(result.hasCoreSignals)
+        #expect(result.components.usedRMSSD)
+        #expect(result.components.hrvStabilityScore != nil)
+        #expect(result.score > 52 && result.score < 70)
+    }
+
+    @Test func lowHRVHighRHRAndHeavyTrainingScoresFatigued() {
+        var (history, records) = makeHistory()
+        // Hard strength sessions on each of the last 3 days
+        for offset in 1...3 {
+            let date = day(offset)
+            let start = calendar.date(byAdding: .hour, value: 17, to: date)!
+            let workout = WorkoutSummary(
+                id: UUID(),
+                workoutType: .traditionalStrengthTraining,
+                startDate: start,
+                endDate: start.addingTimeInterval(5400),
+                duration: 5400,
+                calories: 700,
+                maxHeartRate: 180,
+                strain: 17
+            )
+            if let index = history.firstIndex(where: { $0.date == date }) {
+                history[index].workouts = [workout]
+            }
+        }
+        let metrics = SimpleDailyMetrics(date: today, sleepDuration: 5.5, hrvAverage: 40, restingHeartRate: 63)
+        var record = CNSDayRecord(date: today)
+        record.rmssd = 30
+        record.deepSleepHours = 0.6
+
+        let result = evaluate(today: metrics, todayRecord: record, history: history, records: records)
+
+        #expect(result.level == .fatigued)
+        #expect(!CNSReadinessCalculator.limitingFactors(result.components).isEmpty)
+    }
+
+    @Test func fallsBackToSDNNWithoutHeartbeatData() {
+        let (history, _) = makeHistory()
+        let metrics = SimpleDailyMetrics(date: today, sleepDuration: 7.5, hrvAverage: 60, restingHeartRate: 55)
+
+        let result = evaluate(today: metrics, todayRecord: nil, history: history, records: [:])
+
+        #expect(result.hasCoreSignals)
+        #expect(!result.components.usedRMSSD)
+        #expect(result.components.hrvScore != nil)
+        #expect(result.components.temperatureScore == nil)
+        #expect(result.components.watchCheckScore == nil)
+        #expect(result.score > 50 && result.score < 72)
+    }
+
+    @Test func noHRVOrRestingHRMeansNoScore() {
+        let metrics = SimpleDailyMetrics(date: today, sleepDuration: 7.5)
+        let result = evaluate(today: metrics, todayRecord: nil, history: [], records: [:])
+        #expect(!result.hasCoreSignals)
+    }
+
+    @Test func watchCheckNeedsFiveEarlierChecks() {
+        let check = CNSWatchCheck(date: today, tapsPerSecond: 6, supineHeartRate: 55, standingPeakHeartRate: 80)
+        let few = (1...3).map { CNSWatchCheck(date: day($0), tapsPerSecond: 6, supineHeartRate: 55, standingPeakHeartRate: 80) }
+        #expect(CNSReadinessCalculator.watchCheckDeviation(check, baseline: few) == nil)
+
+        let enough = (1...6).map {
+            CNSWatchCheck(date: day($0), tapsPerSecond: 6 + wobble($0) * 0.2, supineHeartRate: 55, standingPeakHeartRate: 80 + wobble($0) * 2)
+        }
+        let slow = CNSWatchCheck(date: today, tapsPerSecond: 4.5, supineHeartRate: 55, standingPeakHeartRate: 95)
+        #expect((CNSReadinessCalculator.watchCheckDeviation(slow, baseline: enough) ?? 0) < -1)
+    }
+}
