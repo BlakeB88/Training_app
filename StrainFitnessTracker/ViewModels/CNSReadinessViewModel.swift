@@ -20,6 +20,8 @@ final class CNSReadinessViewModel: ObservableObject {
     @Published private(set) var trend: [TrendPoint] = []
     @Published private(set) var heartRateRecoveryTrend: [TrendPoint] = []
     @Published private(set) var isRefreshing = false
+    /// Watch checks before today, oldest first — the baseline today's check is compared with.
+    @Published private(set) var previousWatchChecks: [CNSWatchCheck] = []
 
     private let store = CNSStore.shared
     private let repository = MetricsRepository()
@@ -39,14 +41,26 @@ final class CNSReadinessViewModel: ObservableObject {
     var limitingFactors: [String] { components.map(CNSReadinessCalculator.limitingFactors) ?? [] }
     var hasWatchCheckToday: Bool { today?.watchCheck != nil }
 
+    /// Earlier checks needed before the watch check counts towards the score.
+    static let watchChecksNeeded = 5
+
+    /// Your usual tap speed from earlier checks.
+    var typicalTapsPerSecond: Double? {
+        let values = previousWatchChecks.compactMap(\.tapsPerSecond)
+        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    }
+
+    /// Your usual heart rate rise on standing from earlier checks.
+    var typicalOrthostaticRise: Double? {
+        let values = previousWatchChecks.compactMap(\.orthostaticRise)
+        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    }
+
     /// Baseline-building notice while there isn't enough history for every signal.
     var baselineNote: String? {
-        guard let components else { return nil }
+        guard let components, score != nil else { return nil }
         if components.hrvStabilityScore == nil {
             return "Still learning your normal — HRV stability needs about 3 weeks of nights."
-        }
-        if today?.watchCheck != nil && components.watchCheckScore == nil {
-            return "Watch check saved. It counts towards the score after 5 checks."
         }
         return nil
     }
@@ -55,6 +69,7 @@ final class CNSReadinessViewModel: ObservableObject {
         let day = Date().startOfDay
         today = store.record(for: day)
         todayMetrics = try? repository.fetchDailyMetrics(for: day)
+        previousWatchChecks = store.watchChecks(before: day)
 
         let start = Calendar.current.date(byAdding: .day, value: -13, to: day)!
         let records = store.records(from: start, to: day).values.sorted { $0.date < $1.date }

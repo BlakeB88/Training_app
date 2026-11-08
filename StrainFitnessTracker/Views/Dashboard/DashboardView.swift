@@ -10,6 +10,8 @@ import SwiftUI
 struct DashboardView: View {
     /// Called when the user taps the Stress Monitor card — switches the tab bar to Stress.
     var switchToStress: (() -> Void)? = nil
+    /// Called when the user taps the CNS Readiness card — switches the tab bar to CNS.
+    var switchToCNS: (() -> Void)? = nil
 
     @StateObject private var viewModel = DashboardViewModel(
         dataSyncService: .shared,
@@ -17,6 +19,7 @@ struct DashboardView: View {
         stressMonitorVM: StressMonitorViewModel(healthKitManager: HealthKitManager.shared)
     )
     @StateObject private var hunterViewModel = HunterStatsViewModel()
+    @StateObject private var cnsViewModel = CNSReadinessViewModel()
     @ObservedObject private var cutoffManager = WorkoutCutoffManager.shared
     @ObservedObject private var watchConnectivity = PhoneConnectivityManager.shared
     @State private var activeCutoffPrompt: PendingWorkoutCutoff? = nil
@@ -63,6 +66,11 @@ struct DashboardView: View {
                             
                             // Hunter Rank Card
                             HunterRankCard(snapshot: hunterViewModel.snapshot)
+
+                            // CNS Readiness Card — opens the CNS tab
+                            CNSDashboardCard(record: cnsViewModel.today) {
+                                switchToCNS?()
+                            }
                             
                             // My Dashboard (Detailed Metrics)
                             myDashboardSection

@@ -25,7 +25,10 @@ struct MainTabView: View {
             Group {
                 switch selectedTab {
                 case .home:
-                    DashboardView(switchToStress: { selectedTab = .stress })
+                    DashboardView(
+                        switchToStress: { selectedTab = .stress },
+                        switchToCNS: { selectedTab = .cns }
+                    )
                 case .hunter:
                     HunterStatsView()
                 case .cns:

@@ -22,7 +22,16 @@ struct CNSReadinessView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         header
                         scoreSection
-                        if !viewModel.hasWatchCheckToday {
+                        if let check = viewModel.today?.watchCheck {
+                            CNSWatchCheckCard(
+                                check: check,
+                                checkScore: viewModel.components?.watchCheckScore,
+                                previousChecks: viewModel.previousWatchChecks.count,
+                                checksNeeded: CNSReadinessViewModel.watchChecksNeeded,
+                                typicalTapsPerSecond: viewModel.typicalTapsPerSecond,
+                                typicalRise: viewModel.typicalOrthostaticRise
+                            )
+                        } else {
                             watchCheckPrompt
                         }
                         if let components = viewModel.components {
@@ -72,25 +81,16 @@ struct CNSReadinessView: View {
 
     private var scoreSection: some View {
         VStack(spacing: 16) {
-            ZStack {
-                Circle()
-                    .stroke(Color.cardBackground, lineWidth: 14)
-                Circle()
-                    .trim(from: 0, to: (viewModel.score ?? 0) / 100)
-                    .stroke(scoreColor(viewModel.score), style: StrokeStyle(lineWidth: 14, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .animation(.easeOut, value: viewModel.score)
-                VStack(spacing: 2) {
-                    Text(viewModel.score.map { "\(Int($0.rounded()))" } ?? "--")
-                        .font(.system(size: 48, weight: .bold, design: .rounded))
-                        .foregroundColor(.primaryText)
-                    Text(viewModel.level?.rawValue ?? "No data yet")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(scoreColor(viewModel.score))
-                }
-            }
-            .frame(width: 170, height: 170)
-            .frame(maxWidth: .infinity)
+            CNSBodyGauge(score: viewModel.score, color: scoreColor(viewModel.score))
+                .frame(height: 340)
+                .frame(maxWidth: 420)
+                .frame(maxWidth: .infinity)
+
+            Text(viewModel.level?.rawValue.uppercased() ?? "NO DATA YET")
+                .font(.system(size: 15, weight: .bold))
+                .tracking(2)
+                .foregroundColor(scoreColor(viewModel.score))
+                .frame(maxWidth: .infinity)
 
             if let level = viewModel.level {
                 Text(level.recommendation)
@@ -302,6 +302,158 @@ struct CNSReadinessView: View {
     }
 }
 
+// MARK: - Watch Check Card
+
+/// Shows that this morning's watch check reached the phone, with its results next to
+/// your usual values.
+struct CNSWatchCheckCard: View {
+    let check: CNSWatchCheck
+    /// Nil until there are enough earlier checks to compare against.
+    let checkScore: Double?
+    let previousChecks: Int
+    let checksNeeded: Int
+    let typicalTapsPerSecond: Double?
+    let typicalRise: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(.recoveryZoneGreen)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Watch Check Received")
+                        .font(.headline)
+                        .foregroundColor(.primaryText)
+                    Text("Today at \(check.date.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundColor(.secondaryText)
+                }
+                Spacer()
+                Image(systemName: "applewatch")
+                    .font(.title3)
+                    .foregroundColor(.yellow)
+            }
+
+            HStack(spacing: 10) {
+                stat(
+                    title: "Tap Speed",
+                    value: check.tapsPerSecond.map { String(format: "%.1f/s", $0) },
+                    typical: typicalTapsPerSecond.map { String(format: "usual %.1f/s", $0) }
+                )
+                stat(
+                    title: "Lying HR",
+                    value: check.supineHeartRate.map { "\(Int($0.rounded())) bpm" },
+                    typical: nil
+                )
+                stat(
+                    title: "Stand Rise",
+                    value: check.orthostaticRise.map { "+\(Int($0.rounded())) bpm" },
+                    typical: typicalRise.map { "usual +\(Int($0.rounded()))" }
+                )
+            }
+
+            Divider().background(Color.secondaryText.opacity(0.2))
+
+            statusRow
+        }
+        .padding(16)
+        .background(Color.cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.recoveryZoneGreen.opacity(0.35), lineWidth: 1)
+        )
+        .cornerRadius(16)
+    }
+
+    @ViewBuilder
+    private var statusRow: some View {
+        if let checkScore {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Counted in today's score")
+                    .font(.caption)
+                    .foregroundColor(.secondaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("\(Int(checkScore.rounded()))")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(color(for: checkScore))
+                Text(comparison(for: checkScore))
+                    .font(.caption)
+                    .foregroundColor(.secondaryText)
+                    .lineLimit(1)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Building your baseline: \(min(previousChecks, checksNeeded)) of \(checksNeeded) earlier checks. It counts towards the score after that.")
+                    .font(.caption)
+                    .foregroundColor(.secondaryText)
+                ProgressView(value: Double(min(previousChecks, checksNeeded)), total: Double(checksNeeded))
+                    .tint(.yellow)
+            }
+        }
+    }
+
+    private func stat(title: String, value: String?, typical: String?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.secondaryText)
+                .tracking(0.5)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(value ?? "--")
+                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .foregroundColor(value == nil ? .secondaryText : .primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(typical ?? (value == nil ? "skipped" : " "))
+                .font(.system(size: 10))
+                .foregroundColor(.tertiaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.secondaryCardBackground)
+        .cornerRadius(10)
+    }
+
+    private func color(for score: Double) -> Color {
+        switch score {
+        case AppConstants.Recovery.excellentMin...: return .recoveryZoneGreen
+        case AppConstants.Recovery.fairMin...: return .recoveryZoneYellow
+        default: return .recoveryZoneRed
+        }
+    }
+
+    /// 60 is a typical check for you.
+    private func comparison(for score: Double) -> String {
+        switch score {
+        case AppConstants.Recovery.excellentMin...: return "better than usual"
+        case RecoveryComponents.belowTypicalThreshold...: return "about usual"
+        default: return "below usual"
+        }
+    }
+}
+
 #Preview {
     CNSReadinessView()
+}
+
+#Preview("Watch check card") {
+    VStack(spacing: 16) {
+        CNSWatchCheckCard(
+            check: CNSWatchCheck(date: Date(), tapsPerSecond: 6.4, supineHeartRate: 54, standingPeakHeartRate: 78),
+            checkScore: 68, previousChecks: 9, checksNeeded: 5,
+            typicalTapsPerSecond: 6.1, typicalRise: 26
+        )
+        CNSWatchCheckCard(
+            check: CNSWatchCheck(date: Date(), tapsPerSecond: 6.0, supineHeartRate: nil, standingPeakHeartRate: nil),
+            checkScore: nil, previousChecks: 2, checksNeeded: 5,
+            typicalTapsPerSecond: 5.8, typicalRise: nil
+        )
+    }
+    .padding()
+    .background(Color.appBackground)
 }
