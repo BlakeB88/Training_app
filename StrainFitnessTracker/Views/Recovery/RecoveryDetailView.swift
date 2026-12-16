@@ -29,6 +29,8 @@ struct RecoveryDetailView: View {
                 
                 // Main Recovery Score Card
                 mainRecoveryCard
+
+                IllnessBanner(date: selectedDate)
                 
                 // Recovery Components Breakdown
                 if let components = viewModel.recoveryComponents {
@@ -141,15 +143,21 @@ struct RecoveryDetailView: View {
     // MARK: - Recovery Components Section
     private func recoveryComponentsSection(_ components: RecoveryComponents) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Recovery Factors")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundColor(.primaryText)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Recovery Factors")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.primaryText)
+                
+                Text("Compared with your own baseline — 60 is a typical day for you")
+                    .font(.caption)
+                    .foregroundColor(.secondaryText)
+            }
             
             VStack(spacing: 12) {
                 if let hrvScore = components.hrvScore {
                     RecoveryFactorCard(
                         title: "Heart Rate Variability",
-                        subtitle: "Nervous system recovery",
+                        subtitle: hrvContext(components) ?? "Nervous system recovery",
                         score: hrvScore,
                         icon: "waveform.path.ecg",
                         color: factorColor(hrvScore)
@@ -159,7 +167,7 @@ struct RecoveryDetailView: View {
                 if let rhrScore = components.restingHRScore {
                     RecoveryFactorCard(
                         title: "Resting Heart Rate",
-                        subtitle: "Cardiovascular readiness",
+                        subtitle: rhrContext(components) ?? "Cardiovascular readiness",
                         score: rhrScore,
                         icon: "heart.fill",
                         color: factorColor(rhrScore)
@@ -169,7 +177,7 @@ struct RecoveryDetailView: View {
                 if let sleepScore = components.sleepScore {
                     RecoveryFactorCard(
                         title: "Sleep Performance",
-                        subtitle: "Rest quality",
+                        subtitle: sleepContext(components) ?? "Rest quality",
                         score: sleepScore,
                         icon: "bed.double.fill",
                         color: factorColor(sleepScore)
@@ -177,6 +185,41 @@ struct RecoveryDetailView: View {
                 }
             }
         }
+    }
+    
+    // MARK: - Factor Context
+    
+    /// e.g. "101 ms last night · 3-night 88 · baseline 88"
+    private func hrvContext(_ c: RecoveryComponents) -> String? {
+        guard let hrv = c.hrvValue else { return nil }
+        var parts = ["\(Int(hrv.rounded())) ms last night"]
+        if let smoothed = c.hrvSmoothed, abs(smoothed - hrv) >= 1 {
+            parts.append("3-night \(Int(smoothed.rounded()))")
+        }
+        if let baseline = c.hrvBaseline {
+            parts.append("baseline \(Int(baseline.rounded()))")
+        }
+        return parts.joined(separator: " · ")
+    }
+    
+    /// e.g. "58 bpm · baseline 65"
+    private func rhrContext(_ c: RecoveryComponents) -> String? {
+        guard let rhr = c.restingHRValue else { return nil }
+        var text = "\(Int(rhr.rounded())) bpm"
+        if let baseline = c.rhrBaseline {
+            text += " · baseline \(Int(baseline.rounded()))"
+        }
+        return text
+    }
+    
+    /// e.g. "6h 51m · 97% efficiency"
+    private func sleepContext(_ c: RecoveryComponents) -> String? {
+        guard let hours = c.sleepDuration else { return nil }
+        var text = formatHours(hours)
+        if let efficiency = viewModel.dailyMetrics?.sleepEfficiency {
+            text += " · \(Int(efficiency.rounded()))% efficiency"
+        }
+        return text
     }
     
     // MARK: - Physiological Metrics Section
@@ -427,7 +470,7 @@ struct RecoveryDetailView: View {
             .buttonStyle(.plain)
             
             if isDateSelectorExpanded {
-                DatePicker("Date", selection: $selectedDate, displayedComponents: .date)
+                DatePicker("Date", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
                     .datePickerStyle(.graphical)
                     .padding()
                     .background(Color.cardBackground)
@@ -544,7 +587,8 @@ struct RecoveryFactorCard: View {
             
             Spacer()
             
-            Text("\(Int(score))%")
+            // Not a percentage: the recovery scale, where 60 is typical for you
+            Text("\(Int(score.rounded()))")
                 .font(.system(size: 24, weight: .bold))
                 .foregroundColor(color)
         }

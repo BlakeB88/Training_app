@@ -49,6 +49,7 @@ class MetricsRepository {
         entity.hrvAverage = metrics.hrvAverage ?? 0
         entity.restingHeartRate = metrics.restingHeartRate ?? 0
         entity.lastUpdated = metrics.lastUpdated
+        entity.recoveryComponentsData = metrics.recoveryComponents.flatMap { try? JSONEncoder().encode($0) }
         
         // Save new health metrics
         entity.timeInBed = metrics.timeInBed ?? 0
@@ -114,11 +115,13 @@ class MetricsRepository {
         let context = coreDataStack.viewContext
         let fetchRequest = NSFetchRequest<DailyMetricsEntity>(entityName: "DailyMetricsEntity")
         fetchRequest.predicate = NSPredicate(format: "date == %@", date.startOfDay as NSDate)
-        
+        // If duplicate rows exist for the day, deterministically use the newest.
+        fetchRequest.sortDescriptors = [NSSortDescriptor(key: "lastUpdated", ascending: false)]
+
         guard let entity = try context.fetch(fetchRequest).first else {
             return nil
         }
-        
+
         return convertToSimpleDailyMetrics(entity)
     }
     
@@ -132,11 +135,31 @@ class MetricsRepository {
             endDate.startOfDay as NSDate
         )
         fetchRequest.sortDescriptors = [NSSortDescriptor(key: "date", ascending: true)]
-        
+
         let entities = try context.fetch(fetchRequest)
-        return entities.compactMap { convertToSimpleDailyMetrics($0) }
+
+        // Deduplicate to a single entity per calendar day. Concurrent saves across
+        // Core Data contexts can leave more than one row for the same day, which would
+        // otherwise render as multiple points per day in the weekly charts (stacked
+        // recovery bars, a self-crossing HRV line, overlapping sleep labels). Keep the
+        // most recently updated row for each day.
+        var byDay: [Date: DailyMetricsEntity] = [:]
+        for entity in entities {
+            guard let day = entity.date?.startOfDay else { continue }
+            if let existing = byDay[day] {
+                let existingStamp = existing.lastUpdated ?? .distantPast
+                let candidateStamp = entity.lastUpdated ?? .distantPast
+                if candidateStamp >= existingStamp { byDay[day] = entity }
+            } else {
+                byDay[day] = entity
+            }
+        }
+
+        return byDay.keys.sorted()
+            .compactMap { byDay[$0] }
+            .compactMap { convertToSimpleDailyMetrics($0) }
     }
-    
+
     /// Fetch all daily metrics
     func fetchAllDailyMetrics() throws -> [SimpleDailyMetrics] {
         let context = coreDataStack.viewContext
@@ -338,8 +361,34 @@ class MetricsRepository {
         try saveDailyMetrics(updatedMetrics)
     }
     
+    /// Rewrites only the recovery score and its breakdown for many days in a single save,
+    /// leaving every other column (sleep, workouts, stress…) untouched. A nil score clears it.
+    func updateRecoveryScores(_ updates: [(date: Date, recovery: Double?, components: RecoveryComponents?)]) throws {
+        guard let first = updates.map(\.date).min(), let last = updates.map(\.date).max() else { return }
+
+        let context = coreDataStack.viewContext
+        let fetchRequest = NSFetchRequest<DailyMetricsEntity>(entityName: "DailyMetricsEntity")
+        fetchRequest.predicate = NSPredicate(
+            format: "date >= %@ AND date <= %@",
+            first.startOfDay as NSDate,
+            last.startOfDay as NSDate
+        )
+        let entitiesByDay = Dictionary(grouping: try context.fetch(fetchRequest)) { $0.date?.startOfDay }
+
+        let encoder = JSONEncoder()
+        for update in updates {
+            // Includes any duplicate rows for the day, so whichever one is read back agrees
+            for entity in entitiesByDay[update.date.startOfDay] ?? [] {
+                entity.recovery = update.recovery ?? 0
+                entity.recoveryComponentsData = update.components.flatMap { try? encoder.encode($0) }
+            }
+        }
+
+        coreDataStack.saveContext()
+    }
+
     // MARK: - Helper Methods
-    
+
     private func convertToSimpleDailyMetrics(_ entity: DailyMetricsEntity) -> SimpleDailyMetrics? {
         guard let id = entity.id, let date = entity.date else {
             return nil
@@ -356,17 +405,24 @@ class MetricsRepository {
             stressReadings = try? JSONDecoder().decode([StressReading].self, from: data)
         }
         
+        let recoveryComponents = entity.recoveryComponentsData
+            .flatMap { try? JSONDecoder().decode(RecoveryComponents.self, from: $0) }
+        
+        // sleepStart is a required column, so days without sleep are saved with the
+        // day's midnight as a placeholder. Don't surface that as a real bedtime.
+        let sleepStart = (entity.sleepEnd == nil && entity.sleepStart == date) ? nil : entity.sleepStart
+        
         return SimpleDailyMetrics(
             id: id,
             date: date,
             strain: entity.strain,
             recovery: entity.recovery > 0 ? entity.recovery : nil,
-            recoveryComponents: nil,
+            recoveryComponents: recoveryComponents,
             workouts: workouts,
             
             // Sleep metrics
             sleepDuration: entity.sleepDuration > 0 ? entity.sleepDuration : nil,
-            sleepStart: entity.sleepStart,
+            sleepStart: sleepStart,
             sleepEnd: entity.sleepEnd,
             timeInBed: entity.timeInBed > 0 ? entity.timeInBed : nil,
             sleepEfficiency: entity.sleepEfficiency > 0 ? entity.sleepEfficiency : nil,

@@ -18,7 +18,8 @@ struct HunterStatsEngine {
             body: inputs.bodyComposition,
             swimMasteryScore: swimMasteryScore,
             swimPerformances: swimPerformances,
-            modifiers: modifiers
+            modifiers: modifiers,
+            swimTimesAreSamples: inputs.swimTimesAreSamples
         )
 
         let overallScore = statCards.map { $0.score }.average()
@@ -55,7 +56,8 @@ struct HunterStatsEngine {
         body: BodyCompositionInputs,
         swimMasteryScore: Double,
         swimPerformances: [SwimEventPerformance],
-        modifiers: [DailyModifier]
+        modifiers: [DailyModifier],
+        swimTimesAreSamples: Bool
     ) -> [HunterStat] {
         let sprintEvent = swimPerformances.sorted(by: { $0.definition.distance < $1.definition.distance }).first
         let enduranceEvent = swimPerformances.sorted(by: { $0.definition.distance > $1.definition.distance }).first
@@ -86,7 +88,7 @@ struct HunterStatsEngine {
             let rank = HunterRank.rank(for: score)
             let explanation = explanationFor(category: category, readiness: readiness, body: body, swimMastery: swimMasteryScore)
             let positives = positiveHighlights(for: category, readiness: readiness, body: body, swimMastery: swimMasteryScore)
-            let negatives = negativeHighlights(for: category, readiness: readiness, body: body)
+            let negatives = negativeHighlights(for: category, readiness: readiness, body: body, swimTimesAreSamples: swimTimesAreSamples)
             let trend = trendFor(category: category, readiness: readiness)
             let nextHint = nextRankHint(for: rank, score: score)
 
@@ -246,9 +248,10 @@ struct HunterStatsEngine {
         }
 
         let scored = inputs.map { input -> SwimEventPerformance in
-            let ratio = input.personalRecordSeconds / input.definition.worldRecordSeconds
-            let logScore = -log(ratio)
-            let performanceIndex = max(1, min(100, exp(logScore * 5) * 100))
+            // World Aquatics (FINA/AQUA) points: P = 1000 * (B / T)^3, where B is the base
+            // (world record) time. PI keeps the 0–100 scale, so PI = P / 10.
+            let aquaPoints = 1000 * pow(input.definition.worldRecordSeconds / input.personalRecordSeconds, 3)
+            let performanceIndex = max(1, min(100, aquaPoints / 10))
             let rank = HunterRank.rank(for: performanceIndex)
             let progress = progressToNextRank(for: performanceIndex)
             let timeGap = timeGapToNextRank(
@@ -296,7 +299,8 @@ struct HunterStatsEngine {
 
     private func targetTime(for performanceIndex: Double, worldRecordSeconds: Double) -> TimeInterval {
         let clampedScore = max(1, min(100, performanceIndex))
-        let ratio = pow(100 / clampedScore, 0.2)
+        // Inverse of the World Aquatics points formula: T = B * (1000 / P)^(1/3), with P = PI * 10.
+        let ratio = pow(100 / clampedScore, 1.0 / 3.0)
         return worldRecordSeconds * ratio
     }
 
@@ -352,58 +356,72 @@ struct HunterStatsEngine {
         }
     }
 
+    /// Chips with the measured values behind each stat. Values that weren't measured
+    /// show "--" — the score still uses a typical default for them, but the chip
+    /// shouldn't present that default as your data.
     private func positiveHighlights(
         for category: HunterStatCategory,
         readiness: ReadinessContext,
         body: BodyCompositionInputs,
         swimMastery: Double
     ) -> [String] {
+        func chip(_ label: String, _ measured: Bool, _ value: @autoclosure () -> String) -> String {
+            "\(label) \(measured ? value() : "--")"
+        }
+        let hasLeanMass = body.measured.contains(.leanMass)
+
         switch category {
         case .vitality:
-            return ["Sleep \(String(format: "%.1f h", readiness.sleepDurationHours))",
-                    "HRV \(Int(readiness.hrvAverage)) ms"]
+            return [chip("Sleep", readiness.has.sleep, String(format: "%.1f h", readiness.sleepDurationHours)),
+                    chip("HRV", readiness.has.hrv, "\(Int(readiness.hrvAverage)) ms")]
 
         case .strength:
-            return ["Strain \(String(format: "%.1f", readiness.strainScore))",
-                    "Muscle mass \(Int(body.muscleMass)) lbs"]
+            return [chip("Strain", readiness.has.day, String(format: "%.1f", readiness.strainScore)),
+                    chip("Muscle", hasLeanMass, "\(Int(body.muscleMass)) lbs")]
 
         case .endurance:
-            return ["VO₂Max \(Int(readiness.vo2Max))",
-                    "Steps \(readiness.steps)"]
+            return [chip("VO₂Max", readiness.has.vo2, "\(Int(readiness.vo2Max))"),
+                    chip("Steps", readiness.has.steps, "\(readiness.steps)")]
 
         case .agility:
-            return ["Readiness \(Int(readiness.recoveryScore))",
-                    "Steps \(readiness.steps)"]
+            return [chip("Recovery", readiness.has.recovery, "\(Int(readiness.recoveryScore))"),
+                    chip("Steps", readiness.has.steps, "\(readiness.steps)")]
 
         case .physique:
-            return ["Body fat \(String(format: "%.1f%%", body.bodyFatPercentage))",
-                    "BMI \(String(format: "%.1f", body.bmi))"]
+            return [chip("Body fat", body.measured.contains(.bodyFat), String(format: "%.1f%%", body.bodyFatPercentage)),
+                    chip("BMI", body.measured.contains(.bmi), String(format: "%.1f", body.bmi))]
 
         case .metabolicPower:
-            return ["BMR \(Int(body.bmr))",
-                    "Protein \(Int(body.proteinPercentage))%"]
+            return [chip("BMR", hasLeanMass, "\(Int(body.bmr))"),
+                    chip("Resting HR", readiness.has.restingHR, "\(Int(readiness.restingHeartRate))")]
 
         case .swimMastery:
             return ["Avg PI \(String(format: "%.0f", swimMastery))"]
         }
     }
 
-    private func negativeHighlights(for category: HunterStatCategory, readiness: ReadinessContext, body: BodyCompositionInputs) -> [String] {
+    /// Warnings only fire on measured values, never on defaults.
+    private func negativeHighlights(
+        for category: HunterStatCategory,
+        readiness: ReadinessContext,
+        body: BodyCompositionInputs,
+        swimTimesAreSamples: Bool
+    ) -> [String] {
         switch category {
         case .vitality:
-            return readiness.sleepDurationHours < 7 ? ["Sleep debt active"] : []
+            return readiness.has.sleep && readiness.sleepDurationHours < 7 ? ["Short sleep"] : []
         case .strength:
-            return readiness.strainScore < 10 ? ["Light strain"] : []
+            return readiness.has.day && readiness.strainScore < 10 ? ["Light strain"] : []
         case .endurance:
-            return readiness.steps < 6000 ? ["Low steps"] : []
+            return readiness.has.steps && readiness.steps < 6000 ? ["Low steps"] : []
         case .agility:
-            return readiness.recoveryScore < 60 ? ["Low readiness"] : []
+            return readiness.has.recovery && readiness.recoveryScore < 60 ? ["Low recovery"] : []
         case .physique:
-            return body.bodyFatPercentage > 20 ? ["Cut body fat"] : []
+            return body.measured.contains(.bodyFat) && body.bodyFatPercentage > 20 ? ["Cut body fat"] : []
         case .metabolicPower:
-            return readiness.restingHeartRate > 60 ? ["High resting HR"] : []
+            return readiness.has.restingHR && readiness.restingHeartRate > 60 ? ["High resting HR"] : []
         case .swimMastery:
-            return []
+            return swimTimesAreSamples ? ["Sample times — add yours"] : []
         }
     }
 
@@ -487,11 +505,27 @@ private struct ReadinessContext {
     let restingHeartRateTrendDelta: Double
     let swimTrendDelta: Double
 
+    /// Which values were actually measured; the rest above are scoring defaults.
+    struct Measured {
+        var day = false, sleep = false, hrv = false, recovery = false
+        var vo2 = false, steps = false, restingHR = false
+    }
+    let has: Measured
+
     var dailyReadinessScore: Double {
         return [recoveryScore, hrvAverage / 1.2, sleepEfficiency].average()
     }
 
     init(metrics: SimpleDailyMetrics?, history: [SimpleDailyMetrics]) {
+        has = Measured(
+            day: metrics != nil,
+            sleep: (metrics?.sleepDuration ?? 0) > 0,
+            hrv: (metrics?.hrvAverage ?? 0) > 0,
+            recovery: metrics?.recovery != nil,
+            vo2: (metrics?.vo2Max ?? 0) > 0,
+            steps: metrics?.steps != nil,
+            restingHR: (metrics?.restingHeartRate ?? 0) > 0
+        )
         recoveryScore = metrics?.recovery ?? 55
         strainScore = metrics?.strain ?? 10
         sleepDurationHours = metrics?.sleepDuration ?? 6.5

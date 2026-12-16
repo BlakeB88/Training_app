@@ -106,7 +106,7 @@ struct StrainDetailView: View {
             .buttonStyle(.plain)
             
             if isDateSelectorExpanded {
-                DatePicker("Date", selection: $selectedDate, displayedComponents: .date)
+                DatePicker("Date", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
                     .datePickerStyle(.graphical)
                     .padding()
                     .background(Color.cardBackground)
@@ -276,7 +276,7 @@ struct StrainDetailView: View {
     private var workoutsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("TODAY'S ACTIVITIES")
+                Text(Calendar.current.isDateInToday(selectedDate) ? "TODAY'S ACTIVITIES" : "ACTIVITIES")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondaryText)
                     .tracking(0.5)
@@ -290,7 +290,12 @@ struct StrainDetailView: View {
             
             VStack(spacing: 12) {
                 ForEach(viewModel.workouts) { workout in
-                    WorkoutStrainCard(workout: workout)
+                    NavigationLink {
+                        WorkoutDetailView(workout: workout)
+                    } label: {
+                        WorkoutStrainCard(workout: workout)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -431,7 +436,7 @@ struct StrainDetailView: View {
             
             VStack(alignment: .leading, spacing: 8) {
                 BulletPoint(
-                    text: "Swimming: Heart rate intensity (85%) + pace/calories (15%), with linear duration scaling for endurance work"
+                    text: "Swimming: Heart rate intensity is the primary driver, especially for pool swims; open-water swims still use pace as a secondary signal"
                 )
                 
                 BulletPoint(
@@ -742,10 +747,15 @@ struct WorkoutStrainCard: View {
                     .font(.system(size: 10))
                     .foregroundColor(.tertiaryText)
             }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.tertiaryText)
         }
         .padding(12)
         .background(Color.secondaryCardBackground)
         .cornerRadius(12)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
     }
     
     private func strainColor(_ strain: Double) -> Color {

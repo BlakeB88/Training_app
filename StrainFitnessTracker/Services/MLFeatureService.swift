@@ -9,59 +9,50 @@ import Foundation
 
 @MainActor
 class MLFeatureService {
-    
+
     static let shared = MLFeatureService()
-    
+
     private let repository: MetricsRepository
     private let nutritionQuery: NutritionQuery
-    
+
+    /// Days of history fetched before each target date. Covers the 28-day
+    /// baselines (HRV/RHR/chronic strain) that RecoveryCalculator scores against.
+    private let lookbackDays = 28
+
+    /// Strain below this counts as a rest day.
+    private let restDayStrainThreshold = 5.0
+
     private init() {
         self.repository = MetricsRepository()
         self.nutritionQuery = NutritionQuery()
     }
-    
+
     // MARK: - Generate ML Metrics
-    
-    /// Generate complete ML metrics for a date with all rolling features
-    func generateMLMetrics(for date: Date) async throws -> MLDailyMetrics {
+
+    /// Generate complete ML metrics for a date with all rolling features.
+    /// - Parameter includeNutrition: nutrition needs 7 HealthKit queries per day;
+    ///   pass false for bulk/training runs where the model doesn't use those fields.
+    func generateMLMetrics(for date: Date, includeNutrition: Bool = true) async throws -> MLDailyMetrics {
         print("🤖 Generating ML metrics for \(date.formatted(.dateTime.month().day()))...")
-        
-        // 1. Get base metrics
+
         guard let simple = try repository.fetchDailyMetrics(for: date) else {
             throw MLFeatureError.missingBaseMetrics
         }
-        
-        // 2. Start with base conversion
-        var mlMetrics = MLDailyMetrics(from: simple)
-        
-        // 3. Fetch historical data for rolling features
+
         let calendar = Calendar.current
-        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: date)!
-        let historical = try repository.fetchDailyMetrics(from: sevenDaysAgo, to: date)
-        
-        // 4. Calculate rolling averages
-        mlMetrics = addRollingAverages(to: mlMetrics, historical: historical)
-        
-        // 5. Calculate trends
-        mlMetrics = addTrends(to: mlMetrics, historical: historical)
-        
-        // 6. Calculate deviations from baseline
-        mlMetrics = addDeviations(to: mlMetrics, historical: historical)
-        
-        // 7. Add strain features
-        mlMetrics = addStrainFeatures(to: mlMetrics, historical: historical)
-        
-        // 8. Add circadian features
-        mlMetrics = addCircadianFeatures(to: mlMetrics, historical: historical)
+        let day = date.startOfDay
+        let lookbackStart = calendar.date(byAdding: .day, value: -lookbackDays, to: day)!
+        let historical = try repository.fetchDailyMetrics(from: lookbackStart, to: day)
+            .filter { $0.date.startOfDay < day }
 
-        // 9. Add nutrition data
-        mlMetrics = await addNutritionFeatures(to: mlMetrics, date: date)
+        var mlMetrics = buildFeatures(from: simple, historical: historical)
 
-        // 10. Add derived balance & normalization features
-        mlMetrics = addDerivedBalanceFeatures(to: mlMetrics, historical: historical)
+        if includeNutrition {
+            mlMetrics = await addNutritionFeatures(to: mlMetrics, date: date)
+        }
 
-        // 11. Add tomorrow's recovery if available (target variable)
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: date)!
+        // Tomorrow's recovery if available (target variable)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
         if let tomorrowMetrics = try? repository.fetchDailyMetrics(for: tomorrow) {
             mlMetrics.tomorrowRecovery = tomorrowMetrics.recovery
         }
@@ -69,193 +60,216 @@ class MLFeatureService {
         print("✅ ML metrics generated successfully")
         return mlMetrics
     }
-    
-    /// Generate ML metrics for multiple dates (batch processing)
+
+    /// Generate ML metrics for multiple dates (batch processing).
+    /// Fetches the entire range (plus lookback) in one query and builds features
+    /// in memory with a sliding window — no per-day store round-trips and no
+    /// nutrition queries.
     func generateMLMetricsBatch(from startDate: Date, to endDate: Date) async throws -> [MLDailyMetrics] {
-        var allMetrics: [MLDailyMetrics] = []
-        
         let calendar = Calendar.current
-        var currentDate = startDate
-        
-        var skipped = 0
+        let start = startDate.startOfDay
+        let end = endDate.startOfDay
 
-        while currentDate <= endDate {
-            do {
-                let metrics = try await generateMLMetrics(for: currentDate)
-                allMetrics.append(metrics)
-            } catch {
-                skipped += 1
-                print("⚠️ Skipping ML metrics for \(currentDate.formatted(.dateTime.month().day())): \(error)")
+        let lookbackStart = calendar.date(byAdding: .day, value: -lookbackDays, to: start)!
+        let dayAfterEnd = calendar.date(byAdding: .day, value: 1, to: end)!
+
+        // Repository returns one row per day, ascending
+        let allMetrics = try repository.fetchDailyMetrics(from: lookbackStart, to: dayAfterEnd)
+        let days = allMetrics.map { $0.date.startOfDay }
+
+        var results: [MLDailyMetrics] = []
+        var windowLow = 0
+
+        for index in days.indices where days[index] >= start && days[index] <= end {
+            let day = days[index]
+            let windowStart = calendar.date(byAdding: .day, value: -lookbackDays, to: day)!
+            while days[windowLow] < windowStart { windowLow += 1 }
+
+            var mlMetrics = buildFeatures(from: allMetrics[index], historical: Array(allMetrics[windowLow..<index]))
+
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
+            if index + 1 < days.count, days[index + 1] == tomorrow {
+                mlMetrics.tomorrowRecovery = allMetrics[index + 1].recovery
             }
 
-            currentDate = calendar.date(byAdding: .day, value: 1, to: currentDate)!
+            results.append(mlMetrics)
         }
-        
-        print("📊 Generated \(allMetrics.count) ML metric records")
-        return allMetrics
+
+        let totalDays = (calendar.dateComponents([.day], from: start, to: end).day ?? 0) + 1
+        print("📊 Generated \(results.count) ML metric records (skipped \(totalDays - results.count) days without data)")
+        return results
     }
-    
+
+    // MARK: - Feature Building
+
+    /// Build all derived features from a day's base metrics and its history.
+    /// `historical` must contain only days strictly before the target date, ascending.
+    private func buildFeatures(from simple: SimpleDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+        var mlMetrics = MLDailyMetrics(from: simple)
+
+        let date = mlMetrics.date
+        let last28Days = window(historical, endingBefore: date, days: 28)
+        let last7Days = window(historical, endingBefore: date, days: 7)
+        let last3Days = window(historical, endingBefore: date, days: 3)
+
+        mlMetrics = addRollingAverages(to: mlMetrics, last7Days: last7Days)
+        mlMetrics = addLongBaselines(to: mlMetrics, last28Days: last28Days)
+        mlMetrics = addTrends(to: mlMetrics, last3Days: last3Days)
+        mlMetrics = addDeviations(to: mlMetrics, last7Days: last7Days)
+        mlMetrics = addStrainFeatures(to: mlMetrics, historical: historical, last28Days: last28Days, last7Days: last7Days, last3Days: last3Days)
+        mlMetrics = addCircadianFeatures(to: mlMetrics, last7Days: last7Days)
+        mlMetrics = addDerivedBalanceFeatures(to: mlMetrics, last7Days: last7Days)
+
+        return mlMetrics
+    }
+
+    /// Days within `days` before `date` (exclusive of `date` itself).
+    private func window(_ historical: [SimpleDailyMetrics], endingBefore date: Date, days: Int) -> [SimpleDailyMetrics] {
+        let calendar = Calendar.current
+        guard let windowStart = calendar.date(byAdding: .day, value: -days, to: date) else { return [] }
+        return historical.filter {
+            let d = $0.date.startOfDay
+            return d >= windowStart && d < date
+        }
+    }
+
     // MARK: - Rolling Averages
-    
-    private func addRollingAverages(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+
+    private func addRollingAverages(to metrics: MLDailyMetrics, last7Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
         var updated = metrics
-        
-        // Last 7 days (excluding today)
-        let last7Days = historical.suffix(8).dropLast()
-        
-        // Recovery average
-        let recoveryValues = last7Days.compactMap { $0.recovery }
-        updated.avgRecoveryLast7Days = recoveryValues.isEmpty ? nil : recoveryValues.reduce(0, +) / Double(recoveryValues.count)
-        
-        // HRV average
-        let hrvValues = last7Days.compactMap { $0.hrvAverage }
-        updated.avgHRVLast7Days = hrvValues.isEmpty ? nil : hrvValues.reduce(0, +) / Double(hrvValues.count)
-        
-        // RHR average
-        let rhrValues = last7Days.compactMap { $0.restingHeartRate }
-        updated.avgRHRLast7Days = rhrValues.isEmpty ? nil : rhrValues.reduce(0, +) / Double(rhrValues.count)
-        
-        // Sleep efficiency average
-        let sleepEffValues = last7Days.compactMap { $0.sleepEfficiency }
-        updated.avgSleepEfficiencyLast7Days = sleepEffValues.isEmpty ? nil : sleepEffValues.reduce(0, +) / Double(sleepEffValues.count)
-        
-        // Sleep duration average
-        let sleepDurValues = last7Days.compactMap { $0.sleepDuration }
-        updated.avgSleepLast7Days = sleepDurValues.isEmpty ? nil : sleepDurValues.reduce(0, +) / Double(sleepDurValues.count)
-        
-        // Stress average
-        let stressValues = last7Days.compactMap { $0.averageStress }
-        updated.avgStressLast7Days = stressValues.isEmpty ? nil : stressValues.reduce(0, +) / Double(stressValues.count)
-        
-        // Sleep debt (cumulative)
-        let sleepDebtValues = last7Days.compactMap { $0.sleepDebt }
-        updated.sleepDebtLast7Days = sleepDebtValues.isEmpty ? nil : sleepDebtValues.reduce(0, +)
-        
+
+        updated.avgRecoveryLast7Days = mean(last7Days.compactMap { $0.recovery })
+        updated.avgHRVLast7Days = mean(last7Days.compactMap { $0.hrvAverage })
+        updated.avgRHRLast7Days = mean(last7Days.compactMap { $0.restingHeartRate })
+        updated.avgSleepEfficiencyLast7Days = mean(last7Days.compactMap { $0.sleepEfficiency })
+        updated.avgSleepLast7Days = mean(last7Days.compactMap { $0.sleepDuration })
+        updated.avgStressLast7Days = mean(last7Days.compactMap { $0.averageStress })
+
         return updated
     }
-    
+
+    // MARK: - Long Baselines
+
+    private func addLongBaselines(to metrics: MLDailyMetrics, last28Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
+        var updated = metrics
+
+        updated.avgHRVLast28Days = mean(last28Days.compactMap { $0.hrvAverage })
+        updated.avgRHRLast28Days = mean(last28Days.compactMap { $0.restingHeartRate })
+
+        if let hrv = metrics.hrvAverage, let baseline = updated.avgHRVLast28Days, baseline > 0 {
+            updated.hrvBaselineDeviation = ((hrv - baseline) / baseline) * 100
+        }
+        if let rhr = metrics.restingHeartRate, let baseline = updated.avgRHRLast28Days {
+            updated.rhrBaselineDeviation = rhr - baseline
+        }
+
+        return updated
+    }
+
     // MARK: - Trends
-    
-    private func addTrends(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+
+    private func addTrends(to metrics: MLDailyMetrics, last3Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
         var updated = metrics
-        
-        // Last 3 days (for trend calculation)
-        let last3Days = Array(historical.suffix(4).dropLast())
-        
+
         guard last3Days.count >= 2 else { return updated }
-        
-        // Recovery trend (linear slope)
-        let recoveryValues = last3Days.compactMap { $0.recovery }
-        if recoveryValues.count >= 2 {
-            updated.recoveryTrend3Day = calculateSlope(recoveryValues)
-        }
-        
-        // Sleep trend
-        let sleepValues = last3Days.compactMap { $0.sleepDuration }
-        if sleepValues.count >= 2 {
-            updated.sleepTrend3Day = calculateSlope(sleepValues)
-        }
-        
-        // HRV trend
-        let hrvValues = last3Days.compactMap { $0.hrvAverage }
-        if hrvValues.count >= 2 {
-            updated.hrvTrend3Day = calculateSlope(hrvValues)
-        }
-        
+
+        // Slopes use the actual day offset as x so gaps in the data
+        // don't get treated as adjacent days.
+        updated.recoveryTrend3Day = slope(of: last3Days, relativeTo: metrics.date) { $0.recovery }
+        updated.sleepTrend3Day = slope(of: last3Days, relativeTo: metrics.date) { $0.sleepDuration }
+        updated.hrvTrend3Day = slope(of: last3Days, relativeTo: metrics.date) { $0.hrvAverage }
+
         return updated
     }
-    
+
     // MARK: - Deviations
-    
-    private func addDeviations(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+
+    private func addDeviations(to metrics: MLDailyMetrics, last7Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
         var updated = metrics
-        
-        let last7Days = historical.suffix(8).dropLast()
-        
-        // HRV deviation
-        if let currentHRV = metrics.hrvAverage {
-            let hrvValues = last7Days.compactMap { $0.hrvAverage }
-            if !hrvValues.isEmpty {
-                let avg = hrvValues.reduce(0, +) / Double(hrvValues.count)
-                updated.hrvDeviation = ((currentHRV - avg) / avg) * 100 // percentage
-            }
+
+        // HRV deviation (percentage)
+        if let currentHRV = metrics.hrvAverage,
+           let avg = mean(last7Days.compactMap { $0.hrvAverage }), avg > 0 {
+            updated.hrvDeviation = ((currentHRV - avg) / avg) * 100
         }
-        
-        // RHR deviation
-        if let currentRHR = metrics.restingHeartRate {
-            let rhrValues = last7Days.compactMap { $0.restingHeartRate }
-            if !rhrValues.isEmpty {
-                let avg = rhrValues.reduce(0, +) / Double(rhrValues.count)
-                updated.rhrDeviation = currentRHR - avg // absolute difference
-            }
+
+        // RHR deviation (absolute bpm)
+        if let currentRHR = metrics.restingHeartRate,
+           let avg = mean(last7Days.compactMap { $0.restingHeartRate }) {
+            updated.rhrDeviation = currentRHR - avg
         }
-        
+
         return updated
     }
-    
+
     // MARK: - Strain Features
-    
-    private func addStrainFeatures(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+
+    private func addStrainFeatures(
+        to metrics: MLDailyMetrics,
+        historical: [SimpleDailyMetrics],
+        last28Days: [SimpleDailyMetrics],
+        last7Days: [SimpleDailyMetrics],
+        last3Days: [SimpleDailyMetrics]
+    ) -> MLDailyMetrics {
         var updated = metrics
-        
-        // Days since rest day (strain < 5.0)
+        let calendar = Calendar.current
+
+        // Consecutive training days ending today. Stops at the first rest day
+        // or the first missing day — a gap is unknown, not a training day.
         var daysSinceRest = 0
-        for dayMetrics in historical.reversed() {
-            if dayMetrics.strain < 5.0 {
-                break
+        if metrics.todayStrain >= restDayStrainThreshold {
+            daysSinceRest = 1
+            var expected = calendar.date(byAdding: .day, value: -1, to: metrics.date)!
+            for dayMetrics in historical.reversed() {
+                guard dayMetrics.date.startOfDay == expected,
+                      dayMetrics.strain >= restDayStrainThreshold else { break }
+                daysSinceRest += 1
+                expected = calendar.date(byAdding: .day, value: -1, to: expected)!
             }
-            daysSinceRest += 1
         }
         updated.daysSinceRestDay = daysSinceRest
-        
-        // 7-day strain average
-        let last7Days = historical.suffix(8).dropLast()
+
         let strainValues = last7Days.map { $0.strain }
-        updated.avgStrainLast7Days = strainValues.isEmpty ? nil : strainValues.reduce(0, +) / Double(strainValues.count)
-        
-        // 3-day strain average
-        let last3Days = Array(historical.suffix(4).dropLast())
-        let strain3Day = last3Days.map { $0.strain }
-        updated.avgStrainLast3Days = strain3Day.isEmpty ? nil : strain3Day.reduce(0, +) / Double(strain3Day.count)
-        
-        // Cumulative strain
+        updated.avgStrainLast7Days = mean(strainValues)
+        updated.avgStrainLast3Days = mean(last3Days.map { $0.strain })
         updated.cumulativeStrainLast7Days = strainValues.reduce(0, +)
-        
-        // Is rest day
-        updated.isRestDay = metrics.todayStrain < 5.0
-        
+        updated.avgStrainLast28Days = mean(last28Days.map { $0.strain })
+
+        // Acute:chronic load as of tomorrow morning — both windows include today,
+        // matching the baselines tomorrow's recovery score will be computed with.
+        let acute = mean(last7Days.suffix(6).map { $0.strain } + [metrics.todayStrain])
+        let chronic = mean(last28Days.suffix(27).map { $0.strain } + [metrics.todayStrain])
+        if let acute, let chronic, chronic > 0.5, last28Days.count >= 7 {
+            updated.acuteChronicStrainRatio = acute / chronic
+        }
+
+        updated.isRestDay = metrics.todayStrain < restDayStrainThreshold
+
         return updated
     }
-    
+
     // MARK: - Circadian Features
-    
-    private func addCircadianFeatures(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+
+    private func addCircadianFeatures(to metrics: MLDailyMetrics, last7Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
         var updated = metrics
-        
-        // Calculate average bedtime
-        let last7Days = historical.suffix(8).dropLast()
-        let bedtimes = last7Days.compactMap { $0.sleepStart }
-        
-        if !bedtimes.isEmpty, let currentBedtime = metrics.bedtime {
-            let avgBedtime = calculateAverageBedtime(bedtimes)
-            let variance = abs(currentBedtime.timeIntervalSince(avgBedtime)) / 3600 // hours
-            updated.bedtimeConsistency = variance
+
+        // Deviation from average bedtime, in hours (higher = less consistent)
+        let bedtimes = last7Days.compactMap { $0.sleepStart }.map(bedtimeSeconds)
+        if let avgBedtime = mean(bedtimes), let currentBedtime = metrics.bedtime {
+            updated.bedtimeConsistency = abs(bedtimeSeconds(currentBedtime) - avgBedtime) / 3600
         }
-        
-        // Calculate average wake time
-        let wakeTimes = last7Days.compactMap { $0.sleepEnd }
-        
-        if !wakeTimes.isEmpty, let currentWakeTime = metrics.wakeTime {
-            let avgWakeTime = calculateAverageWakeTime(wakeTimes)
-            let variance = abs(currentWakeTime.timeIntervalSince(avgWakeTime)) / 3600 // hours
-            updated.wakeTimeConsistency = variance
+
+        // Deviation from average wake time, in hours (higher = less consistent)
+        let wakeTimes = last7Days.compactMap { $0.sleepEnd }.map(secondsIntoDay)
+        if let avgWakeTime = mean(wakeTimes), let currentWakeTime = metrics.wakeTime {
+            updated.wakeTimeConsistency = circularDistance(secondsIntoDay(currentWakeTime), avgWakeTime) / 3600
         }
-        
+
         return updated
     }
-    
+
     // MARK: - Nutrition Features
-    
+
     private func addNutritionFeatures(to metrics: MLDailyMetrics, date: Date) async -> MLDailyMetrics {
         var updated = metrics
 
@@ -283,12 +297,16 @@ class MLFeatureService {
             updated.waterIntake = water
             updated.caffeine = caffeine
 
+            // Positive = ate more than burned (surplus), negative = deficit
             if let consumed = calories, let burned = metrics.activeCalories {
                 updated.calorieDeficit = consumed - burned
             }
 
+            // Measure relative to the end of the metric's own day so historical
+            // days don't get "hours since now" garbage values.
             if let lastCaffeineTime = lastCaffeine {
-                updated.hoursSinceLastCaffeine = Date().timeIntervalSince(lastCaffeineTime) / 3600
+                let reference = min(endOfDay, Date())
+                updated.hoursSinceLastCaffeine = reference.timeIntervalSince(lastCaffeineTime) / 3600
             }
 
         } catch {
@@ -301,10 +319,8 @@ class MLFeatureService {
 
     // MARK: - Derived Balance Features
 
-    private func addDerivedBalanceFeatures(to metrics: MLDailyMetrics, historical: [SimpleDailyMetrics]) -> MLDailyMetrics {
+    private func addDerivedBalanceFeatures(to metrics: MLDailyMetrics, last7Days: [SimpleDailyMetrics]) -> MLDailyMetrics {
         var updated = metrics
-
-        let last7Days = historical.suffix(8).dropLast()
 
         // Z-score normalized sleep duration
         if let sleepDuration = metrics.sleepDuration {
@@ -348,14 +364,12 @@ class MLFeatureService {
             updated.hrvToStrainRatio = hrv / denominator
         }
 
-        // Composite stress load score
+        // Composite stress load score. Intentionally independent of how many
+        // readings the sensor happened to take that day.
         if let averageStress = metrics.averageStress {
             let highStressHours = metrics.timeInHighStress ?? 0
             let maxStress = metrics.maxStress ?? averageStress
-            let readingCount = Double(metrics.stressReadingCount ?? 0)
-
-            let exposureWeight = max(1.0, readingCount / 4.0)
-            updated.stressLoad = averageStress * (1 + highStressHours) + maxStress * 0.25 + exposureWeight
+            updated.stressLoad = averageStress * (1 + highStressHours) + maxStress * 0.25
         }
 
         return updated
@@ -364,57 +378,75 @@ class MLFeatureService {
 
     // MARK: - Helper Methods
 
-    private func calculateSlope(_ values: [Double]) -> Double {
-        guard values.count >= 2 else { return 0 }
-        
-        let n = Double(values.count)
-        let xValues = Array(0..<values.count).map { Double($0) }
-        
-        let sumX = xValues.reduce(0, +)
-        let sumY = values.reduce(0, +)
-        let sumXY = zip(xValues, values).map(*).reduce(0, +)
-        let sumXX = xValues.map { $0 * $0 }.reduce(0, +)
-        
-        let slope = (n * sumXY - sumX * sumY) / (n * sumXX - sumX * sumX)
-        return slope
-    }
-    
-    private func calculateAverageBedtime(_ times: [Date]) -> Date {
-        let calendar = Calendar.current
-        let seconds = times.map { time -> Double in
-            let hour = Double(calendar.component(.hour, from: time))
-            let minute = Double(calendar.component(.minute, from: time))
-            return (hour * 3600) + (minute * 60)
-        }
-        
-        let avgSeconds = seconds.reduce(0, +) / Double(seconds.count)
-        let hours = Int(avgSeconds / 3600)
-        let minutes = Int((avgSeconds.truncatingRemainder(dividingBy: 3600)) / 60)
-        
-        var components = DateComponents()
-        components.hour = hours
-        components.minute = minutes
-        
-        return calendar.date(from: components) ?? Date()
-    }
-    
-    private func calculateAverageWakeTime(_ times: [Date]) -> Date {
-        return calculateAverageBedtime(times) // Same logic
+    private func mean(_ values: [Double]) -> Double? {
+        values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
     }
 
+    /// Least-squares slope of `value` over the days in `window`, with x measured in
+    /// days relative to `date` so missing days keep their true spacing.
+    private func slope(
+        of window: [SimpleDailyMetrics],
+        relativeTo date: Date,
+        value: (SimpleDailyMetrics) -> Double?
+    ) -> Double? {
+        let calendar = Calendar.current
+        let points: [(x: Double, y: Double)] = window.compactMap { day in
+            guard let y = value(day) else { return nil }
+            let offset = calendar.dateComponents([.day], from: day.date.startOfDay, to: date).day ?? 0
+            return (x: Double(-offset), y: y)
+        }
+
+        guard points.count >= 2 else { return nil }
+
+        let n = Double(points.count)
+        let sumX = points.reduce(0) { $0 + $1.x }
+        let sumY = points.reduce(0) { $0 + $1.y }
+        let sumXY = points.reduce(0) { $0 + $1.x * $1.y }
+        let sumXX = points.reduce(0) { $0 + $1.x * $1.x }
+
+        let denominator = n * sumXX - sumX * sumX
+        guard denominator != 0 else { return nil }
+
+        return (n * sumXY - sumX * sumY) / denominator
+    }
+
+    /// Seconds since local midnight, ignoring the calendar date.
+    private func secondsIntoDay(_ time: Date) -> Double {
+        let components = Calendar.current.dateComponents([.hour, .minute, .second], from: time)
+        let hours: Int = components.hour ?? 0
+        let minutes: Int = components.minute ?? 0
+        let seconds: Int = components.second ?? 0
+        return Double(hours * 3600 + minutes * 60 + seconds)
+    }
+
+    /// Bedtime as seconds on a noon-to-noon clock, so times that straddle midnight
+    /// (11:30 PM and 12:30 AM) sit next to each other and average to midnight.
+    private func bedtimeSeconds(_ time: Date) -> Double {
+        let seconds = secondsIntoDay(time)
+        return seconds < 12 * 3600 ? seconds + 86400 : seconds
+    }
+
+    /// Shortest distance between two times of day, in seconds (wraps at midnight).
+    private func circularDistance(_ a: Double, _ b: Double) -> Double {
+        let d = abs(a - b).truncatingRemainder(dividingBy: 86400)
+        return min(d, 86400 - d)
+    }
+
+    /// Z-score against recent history, clamped to ±3. Needs at least 4 points, and the
+    /// standard deviation is floored at 2% of the mean so a flat week can't turn a tiny
+    /// change into an extreme score.
     private func calculateZScore(current: Double, history: [Double]) -> Double? {
-        guard history.count >= 2 else { return nil }
+        guard history.count >= 4 else { return nil }
 
         let mean = history.reduce(0, +) / Double(history.count)
         let variance = history.reduce(0) { partial, value in
             let delta = value - mean
             return partial + (delta * delta)
-        }
+        } / Double(history.count - 1)
 
-        let standardDeviation = sqrt(variance / Double(history.count))
-        guard standardDeviation > 0 else { return nil }
-
-        return (current - mean) / standardDeviation
+        let standardDeviation = max(sqrt(variance), abs(mean) * 0.02, 1e-6)
+        let z = (current - mean) / standardDeviation
+        return min(max(z, -3), 3)
     }
 }
 
@@ -423,11 +455,11 @@ class MLFeatureService {
 enum MLFeatureError: LocalizedError {
     case missingBaseMetrics
     case insufficientHistoricalData
-    
+
     var errorDescription: String? {
         switch self {
         case .missingBaseMetrics:
-            return "Base metrics not found for the specified date"
+            return "Today's metrics haven't synced yet. Try again after the next sync."
         case .insufficientHistoricalData:
             return "Not enough historical data to calculate features"
         }

@@ -5,6 +5,7 @@
 //  Automatically trains model daily in the background
 //
 
+#if canImport(CreateML)
 import Foundation
 import BackgroundTasks
 import UIKit
@@ -93,14 +94,9 @@ class MLTrainingScheduler {
         // Schedule next run
         scheduleNextTraining()
         
-        // Set expiration handler
-        task.expirationHandler = {
-            print("⏰ Background task expired")
-            task.setTaskCompleted(success: false)
-        }
-        
-        // Perform training
-        Task { @MainActor in
+        // Perform training. The task reports completion exactly once, including
+        // when the expiration handler cancels it.
+        let training = Task { @MainActor in
             do {
                 try await trainer.trainModel(force: false)
                 task.setTaskCompleted(success: true)
@@ -113,6 +109,11 @@ class MLTrainingScheduler {
                 task.setTaskCompleted(success: false)
             }
         }
+        
+        task.expirationHandler = {
+            print("⏰ Background task expired — cancelling training")
+            training.cancel()
+        }
     }
     #endif
     
@@ -123,6 +124,8 @@ class MLTrainingScheduler {
         // Check if we should train
         guard await shouldTrainOnLaunch() else {
             print("ℹ️  Skipping launch training")
+            // Ensure tomorrow's training stays scheduled even if we already trained today
+            scheduleNextTraining()
             return
         }
         
@@ -159,8 +162,8 @@ class MLTrainingScheduler {
         content.body = "Your prediction model learned from \(trainer.trainingDataCount) days of data"
         content.sound = .default
         
-        if let accuracy = trainer.modelAccuracy {
-            content.body += " (Accuracy: \(String(format: "%.0f%%", accuracy * 100)))"
+        if let error = trainer.validationMAE {
+            content.body += " (typical error ±\(String(format: "%.0f", error)) pts)"
         }
         
         let request = UNNotificationRequest(
@@ -191,15 +194,16 @@ class MLTrainingScheduler {
 // MARK: - App Lifecycle Integration
 
 extension MLTrainingScheduler {
-    
+
     /// Call this from SceneDelegate or App when entering background
     func handleAppBackground() {
         scheduleNextTraining()
     }
-    
+
     /// Call this from SceneDelegate or App when becoming active
     @MainActor
     func handleAppForeground() async {
         await trainOnLaunchIfNeeded()
     }
 }
+#endif // canImport(CreateML)

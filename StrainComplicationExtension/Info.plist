@@ -4,15 +4,8 @@
 <dict>
     <key>NSExtension</key>
     <dict>
-        <key>NSExtensionAttributes</key>
-        <dict>
-            <key>WKWatchKitAppBundleIdentifier</key>
-            <string>com.blake.StrainFitnessTracker.watchkitapp</string>
-        </dict>
         <key>NSExtensionPointIdentifier</key>
-        <string>com.apple.watchkit.complication</string>
-        <key>NSExtensionPrincipalClass</key>
-        <string>$(PRODUCT_MODULE_NAME).ComplicationController</string>
+        <string>com.apple.widgetkit-extension</string>
     </dict>
 </dict>
 </plist>

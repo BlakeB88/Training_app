@@ -28,6 +28,7 @@ class NotificationService: ObservableObject {
         case sleepReminder = "sleep_reminder"
         case workoutCompleted = "workout_completed"
         case sleepScoreReady = "sleep_score_ready"
+        case illnessWarning = "illness_warning"
     }
     
     private init() {}
@@ -106,6 +107,26 @@ class NotificationService: ObservableObject {
         notificationCenter.add(request)
     }
     
+    /// Notify when overnight vitals point to a possible illness
+    func notifyIllnessRisk(level: IllnessRiskLevel, contributors: [IllnessContributor]) {
+        guard level >= .elevated else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = level == .high ? "Your body may be fighting something" : "Vitals off your normal"
+        let details = contributors.prefix(3).map { "\($0.kind.title) \($0.deltaText)" }.joined(separator: " · ")
+        content.body = (details.isEmpty ? level.message : "\(details). \(level.message)") + " Log how you feel in the app or on your watch."
+        content.sound = .default
+
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        let request = UNNotificationRequest(
+            identifier: NotificationIdentifier.illnessWarning.rawValue,
+            content: content,
+            trigger: trigger
+        )
+
+        notificationCenter.add(request)
+    }
+
     /// Schedule sleep reminder
     func scheduleSleepReminder(time: DateComponents = DateComponents(hour: 22, minute: 0)) {
         let content = UNMutableNotificationContent()

@@ -4,18 +4,45 @@
 //
 //  Upgraded with full WHOOP-style UI
 //
-
+#if canImport(CreateML)
 import SwiftUI
 
 struct MLPredictionView: View {
+    /// Bumped by the refresh button / pull-to-refresh to ask the card for a new prediction.
+    @State private var refreshToken = 0
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                RecoveryPredictionCard()
+        // Its own navigation container: this is a tab root, so without one the
+        // title and toolbar never appear.
+        NavigationStack {
+            ZStack {
+                Color.appBackground.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        RecoveryPredictionCard(refreshToken: refreshToken)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                }
+                .refreshable { refreshToken += 1 }
             }
-            .padding(.bottom, 120)
+            .navigationTitle("Prediction")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        refreshToken += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 20))
+                            .foregroundColor(.secondaryText)
+                    }
+                    .accessibilityLabel("Refresh prediction")
+                }
+            }
         }
-        .navigationTitle("AI Recovery Prediction")
     }
 }
 
@@ -23,6 +50,7 @@ struct MLPredictionView: View {
 // MARK: - Recovery Prediction Card (Upgraded WHOOP-style)
 
 struct RecoveryPredictionCard: View {
+    var refreshToken: Int = 0
 
     @StateObject private var trainer = OnDeviceMLTrainer.shared
     @State private var prediction: RecoveryPrediction?
@@ -53,12 +81,16 @@ struct RecoveryPredictionCard: View {
             modelInfoFooter()
         }
         .padding()
-        .background(Color(.secondarySystemBackground))
+        .background(Color.cardBackground)
         .cornerRadius(16)
         .onAppear {
             if trainer.hasTrainedModel() {
                 loadPrediction()
             }
+        }
+        .onChange(of: refreshToken) { _, _ in
+            guard !isLoading else { return }
+            loadPrediction()
         }
     }
 }
@@ -89,8 +121,13 @@ private extension RecoveryPredictionCard {
     var loadingState: some View {
         VStack(spacing: 12) {
             ProgressView().scaleEffect(1.2)
-            Text("Generating Prediction…")
+            Text(trainer.isTraining ? "Retraining model…" : "Generating Prediction…")
                 .foregroundColor(.secondary)
+            if trainer.isTraining {
+                Text("This only happens once after an update")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(.vertical, 20)
     }
@@ -195,9 +232,8 @@ private extension RecoveryPredictionCard {
 
     func recoveryColor(_ value: Double) -> Color {
         switch value {
-        case 85...100: return .green
-        case 70..<85: return .blue
-        case 50..<70: return .orange
+        case AppConstants.Recovery.excellentMin...: return .green
+        case AppConstants.Recovery.fairMin..<AppConstants.Recovery.excellentMin: return .yellow
         default: return .red
         }
     }
@@ -211,7 +247,7 @@ private extension RecoveryPredictionCard {
     func confidenceStrip(_ p: RecoveryPrediction) -> some View {
         VStack(alignment: .leading, spacing: 6) {
 
-            Text("Confidence Interval")
+            Text(p.typicalError.map { "Typically within ±\(Int($0.rounded())) pts" } ?? "Prediction accuracy")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -230,9 +266,21 @@ private extension RecoveryPredictionCard {
             }
             .frame(height: 10)
 
-            Text("\(Int(p.confidence * 100))% confidence")
+            Text("\(Int(p.confidence * 100))% of recent predictions landed within ±10 pts")
                 .font(.caption2)
                 .foregroundColor(.secondary)
+
+            if p.usesBaselineOnly {
+                Text("Not enough signal yet to beat your 7-day average, so that's shown instead.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            if p.isProvisional {
+                Label("Provisional — today's strain and stress are still adding up. Check again this evening.", systemImage: "clock")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
         }
     }
 }
@@ -255,7 +303,7 @@ private extension RecoveryPredictionCard {
             Spacer()
         }
         .padding()
-        .background(Color(.tertiarySystemBackground))
+        .background(Color.secondaryCardBackground)
         .cornerRadius(10)
     }
 }
@@ -315,7 +363,7 @@ private extension RecoveryPredictionCard {
             }
         }
         .padding()
-        .background(Color(.tertiarySystemBackground))
+        .background(Color.secondaryCardBackground)
         .cornerRadius(12)
     }
 
@@ -383,8 +431,8 @@ private extension RecoveryPredictionCard {
             }
         }
         .padding(10)
-        .frame(minWidth: 90)
-        .background(Color(.secondarySystemBackground))
+        .frame(maxWidth: .infinity)
+        .background(Color.secondaryCardBackground)
         .cornerRadius(12)
     }
 }
@@ -448,3 +496,4 @@ private extension RecoveryPredictionCard {
         }
     }
 }
+#endif

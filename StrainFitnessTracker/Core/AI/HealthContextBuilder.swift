@@ -41,6 +41,10 @@ class HealthContextBuilder {
             parts.append("Recovery \(f(rec))/100")
         }
         
+        if let cns = CNSStore.shared.record(for: m.date)?.score {
+            parts.append("CNS readiness \(f(cns))/100")
+        }
+
         if let sleep = m.sleepDuration {
             parts.append("Sleep \(fh(sleep))")
         }

@@ -76,7 +76,7 @@ struct HunterStatsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
-                .padding(.bottom, 100)
+                .padding(.bottom, 8)
             }
             .refreshable {
                 await viewModel.refresh()
@@ -97,6 +97,8 @@ struct HunterStatsView: View {
 
 // MARK: - Rank Info
 private struct HunterRankInfoView: View {
+    @Environment(\.dismiss) private var dismiss
+
     private let rankDetails: [(rank: HunterRank, description: String)] = [
         (.National, "Elites performing at 90+ scores across categories."),
         (.SPlus, "Exceptional performance with pro-level balance."),
@@ -187,6 +189,11 @@ private struct HunterRankInfoView: View {
             .background(Color.appBackground.ignoresSafeArea())
             .navigationTitle("Hunter Guide")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
         .presentationDetents([.fraction(0.5), .medium, .large])
     }
@@ -306,6 +313,8 @@ private struct DailyModifiersBanner: View {
                     }
                     .padding(.vertical, 4)
                 }
+                // The tab bar's bottom margin is for vertical scrolling, not this row
+                .contentMargins(.bottom, 0, for: .scrollContent)
             }
         }
         .padding()
@@ -385,27 +394,35 @@ private struct HunterStatCardView: View {
                     .font(.caption2)
                     .foregroundColor(.secondaryText)
             }
-            HStack(spacing: 6) {
+            // One tag per line: two side by side don't fit a half-width card
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(stat.positives, id: \.self) { positive in
-                    Tag(text: positive, color: .recoveryGreen)
+                    Tag(text: positive, color: positive.hasSuffix("--") ? .secondaryText : .recoveryGreen)
                 }
-            }
-            HStack(spacing: 6) {
                 ForEach(stat.negatives, id: \.self) { negative in
                     Tag(text: negative, color: .warningOrange)
                 }
             }
+            Spacer(minLength: 0)
             HStack {
                 Image(systemName: stat.trend.direction.icon)
                     .foregroundColor(stat.trend.direction.color)
-                Text(String(format: "%.1f vs 30d", stat.trend.delta))
+                Text(trendText)
                     .font(.caption2)
                     .foregroundColor(.secondaryText)
             }
         }
         .padding()
+        // Fill the grid row so cards side by side are the same height
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.cardBackground)
         .cornerRadius(20)
+    }
+
+    /// "+1.2 vs 30d", without a "-0.0" for tiny negative changes.
+    private var trendText: String {
+        let delta = abs(stat.trend.delta) < 0.05 ? 0 : stat.trend.delta
+        return String(format: "%@%.1f vs 30d", delta > 0 ? "+" : "", delta)
     }
 }
 
@@ -416,6 +433,8 @@ private struct Tag: View {
     var body: some View {
         Text(text)
             .font(.caption2)
+            .lineLimit(1)
+            .fixedSize()
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(color.opacity(0.2))

@@ -9,10 +9,13 @@ import SwiftUI
 
 struct MainTabView: View {
     @State private var selectedTab: Tab = .home
+    /// Measured height of the custom tab bar, used to keep scrolling content clear of it.
+    @State private var tabBarHeight: CGFloat = 90
     
     enum Tab {
         case home
         case hunter
+        case cns
         case health
         case stress
         case more
@@ -20,24 +23,58 @@ struct MainTabView: View {
     
     var body: some View {
         ZStack(alignment: .bottom) {
-            // Content
-            Group {
+        Group {
                 switch selectedTab {
                 case .home:
-                    DashboardView()
+                    DashboardView(
+                        switchToStress: { selectedTab = .stress },
+                        switchToCNS: { selectedTab = .cns },
+                        switchToStats: { selectedTab = .hunter }
+                    )
                 case .hunter:
                     HunterStatsView()
+                case .cns:
+                    CNSReadinessView()
                 case .health:
+                    #if canImport(CreateML)
                     MLPredictionView()
+                    #else
+                    // On-device training (Create ML) isn't available here, e.g. the simulator
+                    ZStack {
+                        Color.appBackground.ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            Image(systemName: "brain.head.profile")
+                                .font(.system(size: 44))
+                                .foregroundColor(.secondaryText)
+                            Text("Predictions need an iPhone")
+                                .font(.headline)
+                                .foregroundColor(.primaryText)
+                            Text("The prediction model trains on your device, which isn't supported here.")
+                                .font(.subheadline)
+                                .foregroundColor(.secondaryText)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(32)
+                    }
+                    #endif
                     
                 case .stress:
                     StressView()
                 case .more:
                     MoreView()
                 }
-            }
-            
-            // Custom Tab Bar
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The tab bar floats over the content, so give every scroll view, List and Form
+        // underneath (including pushed detail screens) a bottom margin the bar's height.
+        // Without this their last rows sit hidden behind the bar.
+        .contentMargins(.bottom, tabBarHeight, for: .scrollContent)
+        .contentMargins(.bottom, tabBarHeight, for: .scrollIndicators)
+
+            // Full-height so ignoring the keyboard keeps the bar pinned at the bottom
+            // (behind the keyboard) instead of riding up on top of it
+            VStack(spacing: 0) {
+            Spacer(minLength: 0)
             HStack(spacing: 0) {
                 TabBarButton(
                     icon: "house.fill",
@@ -53,6 +90,14 @@ struct MainTabView: View {
                     isSelected: selectedTab == .hunter
                 ) {
                     selectedTab = .hunter
+                }
+
+                TabBarButton(
+                    icon: "bolt.fill",
+                    label: "CNS",
+                    isSelected: selectedTab == .cns
+                ) {
+                    selectedTab = .cns
                 }
 
                 TabBarButton(
@@ -80,14 +125,15 @@ struct MainTabView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.top, 8)
+            .padding(.top, 4)
             .padding(.bottom, 20)
-            .background(
-                Color.cardBackground
-                    .ignoresSafeArea(edges: .bottom)
-            )
+            .background(Color.cardBackground)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { tabBarHeight = $0 }
+            }
+            .ignoresSafeArea(.keyboard)
         }
-        .ignoresSafeArea(edges: .bottom)
+        // Only the container edge: content still moves out of the keyboard's way
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 }
 
@@ -101,10 +147,12 @@ struct TabBarButton: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
+                // Fixed icon box so labels line up whatever each symbol's height
                 Image(systemName: icon)
                     .font(.system(size: 22))
                     .foregroundColor(isSelected ? .accentBlue : .secondaryText)
-                
+                    .frame(width: 30, height: 26)
+
                 Text(label)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(isSelected ? .accentBlue : .secondaryText)
@@ -181,21 +229,18 @@ struct StressView: View {
                             stressTipsCard
                         }
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 100)
+                        .padding(.bottom, 8)
                     }
                     .refreshable {
                         await viewModel.refreshData()
                     }
                 }
             }
-            .navigationBarTitleDisplayMode(.inline)
+            // A real navigation title: oversized text in a toolbar item gets folded into
+            // an empty "…" overflow button on iOS 26.
+            .navigationTitle("Stress Monitor")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Text("Stress Monitor")
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundColor(.primaryText)
-                }
-                
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: {
                         Task {
@@ -224,7 +269,7 @@ struct StressView: View {
                         .foregroundColor(.secondaryText)
                         .tracking(1)
                     
-                    Text("Last updated \(formattedLastUpdate)")
+                    Text(viewModel.hasStressData ? "Last updated \(formattedLastUpdate)" : "No readings yet today")
                         .font(.system(size: 11))
                         .foregroundColor(.tertiaryText)
                 }
@@ -233,7 +278,7 @@ struct StressView: View {
             }
             
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(String(format: "%.1f", viewModel.metrics.currentStress))
+                Text(viewModel.hasStressData ? String(format: "%.1f", viewModel.metrics.currentStress) : "--")
                     .font(.system(size: 60, weight: .bold, design: .rounded))
                     .foregroundColor(.primaryText)
                 
@@ -281,15 +326,15 @@ struct StressView: View {
                 HStack(spacing: 12) {
                     stressMetricCard(
                         title: "Average",
-                        value: viewModel.metrics.stressHistory.isEmpty ? 0 :
+                        value: viewModel.metrics.stressHistory.isEmpty ? nil :
                             viewModel.metrics.stressHistory.map { $0.value }.reduce(0, +) / Double(viewModel.metrics.stressHistory.count),
                         icon: "chart.bar.fill",
                         color: .stressMedium
                     )
-                    
+
                     stressMetricCard(
                         title: "Max",
-                        value: viewModel.metrics.stressHistory.map { $0.value }.max() ?? 0,
+                        value: viewModel.metrics.stressHistory.map { $0.value }.max(),
                         icon: "arrow.up.circle.fill",
                         color: .stressHigh
                     )
@@ -305,7 +350,7 @@ struct StressView: View {
     }
     
     // MARK: - Stress Metric Card Component
-    private func stressMetricCard(title: String, value: Double, icon: String, color: Color) -> some View {
+    private func stressMetricCard(title: String, value: Double?, icon: String, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: icon)
@@ -318,7 +363,7 @@ struct StressView: View {
                     .tracking(0.5)
             }
             
-            Text(String(format: "%.1f", value))
+            Text(value.map { String(format: "%.1f", $0) } ?? "--")
                 .font(.system(size: 32, weight: .bold, design: .rounded))
                 .foregroundColor(.primaryText)
         }
@@ -373,7 +418,7 @@ struct StressView: View {
             }
             
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(timeInHighStressFormatted)
+                Text(viewModel.hasStressData ? timeInHighStressFormatted : "--")
                     .font(.system(size: 32, weight: .bold, design: .rounded))
                     .foregroundColor(.primaryText)
                 
@@ -505,7 +550,9 @@ struct StressView: View {
     // MARK: - Helper Methods
     
     private var stressLevel: String {
-        if viewModel.metrics.currentStress < 1.0 {
+        if !viewModel.hasStressData {
+            return "No data"
+        } else if viewModel.metrics.currentStress < 1.0 {
             return "Low"
         } else if viewModel.metrics.currentStress < 2.0 {
             return "Medium"
@@ -515,7 +562,9 @@ struct StressView: View {
     }
     
     private var stressLevelColor: Color {
-        if viewModel.metrics.currentStress < 1.0 {
+        if !viewModel.hasStressData {
+            return .secondaryText
+        } else if viewModel.metrics.currentStress < 1.0 {
             return .stressLow
         } else if viewModel.metrics.currentStress < 2.0 {
             return .stressMedium
@@ -525,8 +574,9 @@ struct StressView: View {
     }
     
     private func barColor(for index: Int) -> Color {
+        guard viewModel.hasStressData else { return .secondaryText.opacity(0.25) }
         let level = viewModel.metrics.currentStress
-        
+
         if index == 0 { // Low bar
             return level >= 0 ? (level < 1.0 ? stressLevelColor : .stressLow.opacity(0.3)) : .stressLow.opacity(0.3)
         } else if index == 1 { // Medium bar
@@ -544,20 +594,17 @@ struct StressView: View {
     }
     
     private var timeInHighStressFormatted: String {
-        let highStressReadings = viewModel.metrics.stressHistory.filter { $0.value >= 2.0 }
-        
-        guard !highStressReadings.isEmpty,
-              let firstReading = highStressReadings.first,
-              let lastReading = highStressReadings.last else {
-            return "0"
+        // Each high reading counts until the next reading, so two spikes hours apart
+        // aren't counted as hours of high stress. Gaps (watch off) are capped.
+        let readings = viewModel.metrics.stressHistory.sorted { $0.timestamp < $1.timestamp }
+        let maxGap: TimeInterval = 30 * 60
+        var total: TimeInterval = 0
+        for (index, reading) in readings.enumerated() where reading.value >= 2.0 {
+            let next = index + 1 < readings.count ? readings[index + 1].timestamp : nil
+            let gap = next.map { $0.timeIntervalSince(reading.timestamp) } ?? 5 * 60
+            total += min(max(gap, 0), maxGap)
         }
-        
-        // Calculate approximate time in high stress
-        // Assuming readings are roughly evenly distributed
-        let totalTime = lastReading.timestamp.timeIntervalSince(firstReading.timestamp)
-        let hours = totalTime / 3600
-        
-        return String(format: "%.1f", max(0, hours))
+        return String(format: "%.1f", total / 3600)
     }
     
     private func calculateDistribution(for range: Range<Double>) -> Double {
@@ -610,25 +657,25 @@ struct MoreView: View {
                 
                 List {
                     Section {
-                        NavigationLink(destination: Text("Profile")) {
+                        NavigationLink(destination: ProfileSetupView()) {
                             Label("Profile", systemImage: "person.fill")
                         }
-                        
-                        NavigationLink(destination: Text("Settings")) {
+
+                        NavigationLink(destination: SettingsView()) {
                             Label("Settings", systemImage: "gearshape.fill")
                         }
-                        
-                        NavigationLink(destination: Text("Notifications")) {
+
+                        NavigationLink(destination: NotificationSettingsView()) {
                             Label("Notifications", systemImage: "bell.fill")
                         }
                     }
-                    
+
                     Section {
-                        NavigationLink(destination: Text("Help & Support")) {
+                        NavigationLink(destination: HelpView()) {
                             Label("Help & Support", systemImage: "questionmark.circle.fill")
                         }
-                        
-                        NavigationLink(destination: Text("About")) {
+
+                        NavigationLink(destination: AboutView()) {
                             Label("About", systemImage: "info.circle.fill")
                         }
                     }

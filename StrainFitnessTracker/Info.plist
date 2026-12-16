@@ -5,9 +5,12 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.straintracker.ml.training</string>
+		<string>com.straintracker.sync</string>
+		<string>com.straintracker.refresh</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>fetch</string>
 		<string>processing</string>
 	</array>
 </dict>

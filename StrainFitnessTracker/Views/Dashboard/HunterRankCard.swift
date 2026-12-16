@@ -9,9 +9,12 @@ import SwiftUI
 
 struct HunterRankCard: View {
     let snapshot: HunterStatsSnapshot?
+    /// Opens the Stats tab. HunterStatsView has its own navigation stack, so pushing it
+    /// from the dashboard stacked two navigation bars.
+    var onTap: () -> Void = {}
     
     var body: some View {
-        NavigationLink(destination: HunterStatsView()) {
+        Button(action: onTap) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
@@ -111,6 +114,7 @@ struct HunterRankCard: View {
             .padding(16)
             .background(Color.cardBackground)
             .cornerRadius(20)
+            .contentShape(RoundedRectangle(cornerRadius: 20))
         }
         .buttonStyle(PlainButtonStyle())
     }

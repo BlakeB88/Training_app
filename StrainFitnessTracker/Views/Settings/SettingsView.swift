@@ -1,12 +1,18 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @AppStorage("userAge") private var userAge: Int = 20
-    @AppStorage("userWeight") private var userWeight: Double = 80.0
+    // Defaults match ProfileSetupView so both screens show the same values
+    @AppStorage("userAge") private var userAge: Int = 30
+    @AppStorage("userWeight") private var userWeight: Double = 70.0
     @AppStorage("userGender") private var userGender: String = "Male"
-    @AppStorage("notificationsEnabled") private var notificationsEnabled: Bool = true
-    @AppStorage("dailyReminderTime") private var dailyReminderTime: Date = Calendar.current.date(from: DateComponents(hour: 9, minute: 0)) ?? Date()
-    
+    @ObservedObject private var syncService = DataSyncService.shared
+    @State private var syncMessage: String?
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "1.0") (\(info?["CFBundleVersion"] as? String ?? "1"))"
+    }
+
     var body: some View {
         Form {
             // Profile Section
@@ -22,7 +28,8 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Profile")
                                 .font(.headline)
-                            Text("\(userAge) years • \(Int(userWeight)) kg • \(userGender)")
+                            // Weight is saved in kg; shown in pounds
+                            Text("\(userAge) years • \(Int((userWeight * 2.20462).rounded())) lb • \(userGender)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -49,84 +56,50 @@ struct SettingsView: View {
             
             // Notifications Section
             Section {
-                Toggle(isOn: $notificationsEnabled) {
+                NavigationLink {
+                    NotificationSettingsView()
+                } label: {
                     HStack {
                         Image(systemName: "bell.fill")
                             .foregroundColor(.orange)
-                        Text("Enable Notifications")
+                        Text("Notifications")
                     }
-                }
-                
-                if notificationsEnabled {
-                    DatePicker("Daily Reminder", selection: $dailyReminderTime, displayedComponents: .hourAndMinute)
                 }
             } header: {
                 Text("Notifications")
-            } footer: {
-                Text("Receive daily reminders to check your recovery and strain.")
             }
-            
+
             // Data Section
             Section {
                 Button {
-                    // Sync data action
+                    Task {
+                        syncMessage = nil
+                        let success = await syncService.fullSync(days: 7, forceRefresh: true)
+                        syncMessage = success ? "Synced the last 7 days" : "Sync didn't finish. Try again."
+                    }
                 } label: {
                     HStack {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .foregroundColor(.blue)
-                        Text("Sync HealthKit Data")
+                        Text("Sync Last 7 Days")
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        if syncService.isSyncing {
+                            ProgressView()
+                        }
                     }
                 }
-                
-                Button {
-                    // Export data action
-                } label: {
-                    HStack {
-                        Image(systemName: "square.and.arrow.up")
-                            .foregroundColor(.blue)
-                        Text("Export Data")
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
+                .disabled(syncService.isSyncing)
             } header: {
                 Text("Data Management")
+            } footer: {
+                if let syncMessage {
+                    Text(syncMessage)
+                }
             }
-            
+
             // About Section
             Section {
-                HStack {
-                    Text("Version")
-                    Spacer()
-                    Text("1.0.0")
-                        .foregroundColor(.secondary)
-                }
-                
-                Link(destination: URL(string: "https://example.com/privacy")!) {
-                    HStack {
-                        Text("Privacy Policy")
-                        Spacer()
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                
-                Link(destination: URL(string: "https://example.com/terms")!) {
-                    HStack {
-                        Text("Terms of Service")
-                        Spacer()
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
+                LabeledContent("Version", value: version)
             } header: {
                 Text("About")
             }

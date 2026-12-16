@@ -15,7 +15,10 @@ class DashboardViewModel: ObservableObject {
     // MARK: - Published Properties
     @Published var metrics: DailyMetrics
     @Published var weekData: StrainRecoveryWeekData
+    @Published var weekSleepData: [SleepWeekEntry] = []
     @Published var detailedMetrics: [HealthMetric] = []
+    /// Exactly the 5 metrics that feed the "x/5 in range" Health Monitor score.
+    @Published var healthMonitorMetrics: [HealthMetric] = []
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
     @Published var needsAuthorization: Bool = false
@@ -30,6 +33,9 @@ class DashboardViewModel: ObservableObject {
     
     private var cancellables = Set<AnyCancellable>()
     private var hasInitialized = false
+    private var displayedDate = Date().startOfDay
+    private var lastLoadKey: String?
+    private var lastLoadAt: Date?
     
     // MARK: - Initialization
     init(
@@ -41,10 +47,10 @@ class DashboardViewModel: ObservableObject {
         self.repository = repository
         self.stressMonitorVM = stressMonitorVM
         
-        // Start with sample data (will be replaced on first load)
+        // Placeholder until the first load replaces it; the loading view covers it
         self.metrics = DailyMetrics.sampleData
-        self.weekData = StrainRecoveryWeekData.sampleData
-        self.detailedMetrics = Self.generateDetailedMetrics(from: metrics)
+        self.weekData = StrainRecoveryWeekData(weekDays: [])
+        self.detailedMetrics = Self.generateDetailedMetrics(from: SimpleDailyMetrics(date: Date()), history: [])
     }
     
     // MARK: - Computed Properties for Time Display
@@ -96,6 +102,10 @@ class DashboardViewModel: ObservableObject {
         return "No data"
     }
     
+    /// True when the day has stress readings. Without them the stored stress is 0, which
+    /// must not be shown as "low stress".
+    var hasStressData: Bool { !metrics.stressHistory.isEmpty }
+
     /// Simple display for cards - just the reading time
     var lastStressUpdateSimple: String {
         if let lastReading = metrics.stressHistory.last {
@@ -144,22 +154,50 @@ class DashboardViewModel: ObservableObject {
         
         // Try to load data from repository first (might have cached data)
         await loadFromRepository()
-        
-        // If no data exists or data is old, do initial sync with force refresh
-        let shouldForceRefresh = shouldRefreshData()
-        if metrics.date != Date().startOfDay || shouldForceRefresh {
-            await refreshData(forceRefresh: shouldForceRefresh)
-        }
-        
-        isLoading = false
-        
-        DataSharingManager.shared.saveMetrics(recovery: 75, strain: 45, exertion: 60)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            if let test = DataSharingManager.shared.getLatestMetrics() {
-                print("✅ App Groups WORKING: R=\(test.recoveryPercentage)% S=\(test.strainPercentage)%")
-            } else {
-                print("❌ App Groups NOT WORKING!")
+        if dataSyncService.lastSyncDate == nil {
+            // First ever launch — pull 28 days so the baseline calculator has
+            // enough HRV + RHR history to work with immediately.
+            print("📅 First launch — performing 28-day historical backfill for baseline...")
+            if await dataSyncService.fullSync(days: 28, forceRefresh: true) {
+                dataSyncService.markRecoveryHistoryCurrent()
+            }
+            await loadFromRepository()
+        } else if needsBaselineBackfill() {
+            // App has been used before but HRV/RHR baselines still aren't established
+            // (e.g. sync window was too short, or some days lacked Apple Watch data).
+            // Backfill silently — no loading spinner, data already showing.
+            print("📅 Baseline not yet established — backfilling 28 days of history...")
+            await dataSyncService.fullSync(days: 28, forceRefresh: false)
+            await loadFromRepository()
+        } else {
+            // Normal refresh path.
+            let shouldForceRefresh = shouldRefreshData()
+            if metrics.date != Date().startOfDay || shouldForceRefresh {
+                await refreshData(forceRefresh: shouldForceRefresh)
+            }
+        }
+
+        isLoading = false
+
+        // Recovery/strain algorithm changed — rescore stored history in the background
+        // (today is already fresh above), then retrain the prediction model on it.
+        #if DEBUG
+        dataSyncService.logRecoveryDiagnostics()
+        #endif
+
+        Task {
+            await dataSyncService.backfillCNSHistoryIfNeeded()
+            // After CNS: illness reads wrist temperature from the CNS store
+            await dataSyncService.backfillIllnessHistoryIfNeeded()
+        }
+
+        if dataSyncService.needsRecoveryHistoryRebuild {
+            Task {
+                guard await dataSyncService.rebuildRecoveryHistoryIfNeeded() else { return }
+                #if canImport(CreateML)
+                try? await OnDeviceMLTrainer.shared.trainModel(force: true)
+                #endif
             }
         }
     }
@@ -178,8 +216,12 @@ class DashboardViewModel: ObservableObject {
         
         print("🔄 Dashboard refresh requested (force: \(forceRefresh))")
         
-        // 1. Sync with HealthKit (now includes force refresh option!)
-        await dataSyncService.quickSync(forceRefresh: forceRefresh)
+        // Keep refreshes scoped to the day currently shown in the dashboard.
+        if Calendar.current.isDateInToday(displayedDate) {
+            await dataSyncService.quickSync(forceRefresh: forceRefresh)
+        } else {
+            await dataSyncService.syncDate(displayedDate, forceRefresh: forceRefresh)
+        }
         
         // 2. Check for errors
         if let syncError = dataSyncService.syncError {
@@ -211,18 +253,22 @@ class DashboardViewModel: ObservableObject {
     }
     
     /// Load data for a specific date
-    func loadData(for date: Date, forceRefresh: Bool = false) async {
+    /// - Parameter showsLoading: false re-syncs in place, keeping the dashboard on screen
+    ///   (and its scroll position) instead of swapping it for the loading spinner.
+    func loadData(for date: Date, forceRefresh: Bool = false, showsLoading: Bool = true) async {
         guard HealthKitManager.shared.isAuthorized else {
             errorMessage = "HealthKit access required"
             needsAuthorization = true
             return
         }
+
+        displayedDate = date.startOfDay
         
-        isLoading = true
+        if showsLoading { isLoading = true }
         errorMessage = nil
         
         // Sync that specific date
-        await dataSyncService.syncDate(date, forceRefresh: forceRefresh)
+        await dataSyncService.syncDate(displayedDate, forceRefresh: forceRefresh)
         
         // Check for sync errors
         if let syncError = dataSyncService.syncError {
@@ -232,9 +278,9 @@ class DashboardViewModel: ObservableObject {
         }
         
         // Load from repository
-        await loadFromRepository(for: date)
+        await loadFromRepository(for: displayedDate)
         
-        isLoading = false
+        if showsLoading { isLoading = false }
     }
     
     /// Sync with HealthKit (full sync with force refresh)
@@ -254,17 +300,35 @@ class DashboardViewModel: ObservableObject {
             }
         }
         
-        // Do full sync (last 7 days) with force refresh
-        await dataSyncService.fullSync(days: 7, forceRefresh: true)
+        // Sync last 28 days so the baseline calculator always has enough HRV/RHR history.
+        await dataSyncService.fullSync(days: 28, forceRefresh: true)
         
         // Load fresh data
-        await loadFromRepository()
+        await loadFromRepository(for: displayedDate)
         
         isLoading = false
     }
     
     // MARK: - Private Methods
     
+    /// Returns true when the CoreData history doesn't have enough days with both
+    /// HRV and RHR to establish a personal baseline (requires 7 valid days).
+    private func needsBaselineBackfill() -> Bool {
+        guard let recentMetrics = try? repository.fetchRecentDailyMetrics(days: 28) else {
+            return true
+        }
+        let validDays = recentMetrics.filter {
+            $0.hrvAverage != nil && $0.restingHeartRate != nil
+        }.count
+        let needed = AppConstants.Baseline.minimumDaysForBaseline
+        if validDays < needed {
+            print("📊 Baseline check: \(validDays)/\(needed) valid HRV+RHR days — backfill needed")
+            return true
+        }
+        print("📊 Baseline check: \(validDays)/\(needed) valid days — baseline OK")
+        return false
+    }
+
     /// Check if we should force refresh data
     private func shouldRefreshData() -> Bool {
         // Force refresh if no sync yet
@@ -299,16 +363,43 @@ class DashboardViewModel: ObservableObject {
     }
     
     private func loadFromRepository(for date: Date = Date()) async {
-        print("📂 Loading from repository for \(date.formatted())...")
+        let normalizedDate = date.startOfDay
+        displayedDate = normalizedDate
+        print("📂 Loading from repository for \(normalizedDate.formatted())...")
         
-        // Load today's metrics
-        guard let simpleDailyMetrics = try? repository.fetchDailyMetrics(for: date) else {
-            // No data yet - this is normal for first launch
-            print("⚠️ No data in repository for \(date.formatted())")
-            // Keep showing sample data
+        // Load the day's metrics. A day with nothing stored shows as empty ("--"), rather
+        // than keeping whatever day was on screen before.
+        let stored = try? repository.fetchDailyMetrics(for: normalizedDate)
+        if stored == nil {
+            print("⚠️ No data in repository for \(normalizedDate.formatted())")
+        }
+
+        // Several callers (explicit reloads plus the sync observer) can ask for the same
+        // reload moments apart. Skip it when nothing stored has changed since.
+        let loadKey = "\(normalizedDate.timeIntervalSince1970)-\(stored?.lastUpdated.timeIntervalSince1970 ?? 0)"
+        if loadKey == lastLoadKey, let lastLoadAt, Date().timeIntervalSince(lastLoadAt) < 2 {
             return
         }
-        
+        lastLoadKey = loadKey
+        lastLoadAt = Date()
+        var simpleDailyMetrics = stored ?? SimpleDailyMetrics(date: normalizedDate)
+
+        // BaselineMetrics is intentionally never persisted to CoreData (no schema field for it).
+        // Recompute it fresh from the stored per-day HRV + RHR rows on every load.
+        // This is cheap — it's just an average over in-memory CoreData records.
+        // Same baselines the recovery score used: the 28 days before this date.
+        let baselineStart = Calendar.current.date(byAdding: .day, value: -RecoveryBaselines.windowDays, to: normalizedDate)!
+        let historicalForBaseline = (try? repository.fetchDailyMetrics(from: baselineStart, to: normalizedDate)) ?? []
+        let baselines = RecoveryBaselines.from(history: historicalForBaseline, before: normalizedDate)
+        simpleDailyMetrics.baselineMetrics = baselines.lnHRVMean == nil && baselines.rhrMean == nil
+            ? nil
+            : baselines.asBaselineMetrics(for: normalizedDate)
+        if let b = simpleDailyMetrics.baselineMetrics {
+            print("  ✅ Baseline recomputed: HRV=\(String(format: "%.1f", b.hrvBaseline ?? 0)) ms, RHR=\(String(format: "%.1f", b.rhrBaseline ?? 0)) bpm (\(b.daysOfData) days)")
+        } else {
+            print("  ⚠️ Baseline unavailable — need \(AppConstants.Baseline.minimumDaysForBaseline) days with HRV+RHR data (have \(historicalForBaseline.filter { $0.hrvAverage != nil && $0.restingHeartRate != nil }.count))")
+        }
+
         print("✅ Found metrics in repository:")
         print("  Date: \(simpleDailyMetrics.date.formatted())")
         print("  Sleep Duration: \(simpleDailyMetrics.sleepDuration ?? 0) hours")
@@ -331,18 +422,24 @@ class DashboardViewModel: ObservableObject {
         print("    Last Updated: \(lastUpdated.formatted(date: .omitted, time: .shortened)) (\(minutesAgo) min ago)")
         
         // Load week data
-        let weekStart = Calendar.current.date(byAdding: .day, value: -6, to: date)!
-        let weekMetrics = (try? repository.fetchDailyMetrics(from: weekStart, to: date)) ?? []
+        let weekStart = Calendar.current.date(byAdding: .day, value: -6, to: normalizedDate)!
+        let weekMetrics = (try? repository.fetchDailyMetrics(from: weekStart, to: normalizedDate)) ?? []
         print("  📊 Loaded \(weekMetrics.count) days of week data")
         
         // Convert to UI models
-        let uiMetrics = convertToUIMetrics(simpleDailyMetrics)
-        let uiWeekData = convertToWeekData(weekMetrics)
-        
+        let uiMetrics    = convertToUIMetrics(simpleDailyMetrics)
+        let uiWeekData   = convertToWeekData(weekMetrics, endingOn: normalizedDate)
+        let uiSleepData  = buildSleepWeekData(weekMetrics)
+
         // Update UI
-        self.metrics = uiMetrics
-        self.weekData = uiWeekData
-        self.detailedMetrics = Self.generateDetailedMetrics(from: metrics)
+        self.metrics       = uiMetrics
+        self.weekData      = uiWeekData
+        self.weekSleepData = uiSleepData
+        self.detailedMetrics = Self.generateDetailedMetrics(
+            from: simpleDailyMetrics,
+            history: historicalForBaseline.filter { $0.date.startOfDay < normalizedDate }
+        )
+        self.healthMonitorMetrics = Self.generateHealthMonitorMetrics(from: simpleDailyMetrics)
         
         print("✅ Dashboard UI updated with real data")
         // Trigger widget/complication refresh
@@ -372,12 +469,15 @@ class DashboardViewModel: ObservableObject {
     }
     
     private func setupObservers() {
-        // Observe sync completion
+        // Observe sync completion. Syncs often finish in bursts (quick sync, then full
+        // sync), so wait for the burst to end and reload once.
         dataSyncService.$lastSyncDate
             .dropFirst()
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 Task { @MainActor in
-                    await self?.loadFromRepository()
+                    guard let self else { return }
+                    await self.loadFromRepository(for: self.displayedDate)
                 }
             }
             .store(in: &cancellables)
@@ -432,12 +532,14 @@ class DashboardViewModel: ObservableObject {
         print("    Stress history points: \(stressHistory.count)")
         print("    Current stress: \(currentStress)")
         
+        let healthCounts = calculateMetricsInRange(simple)
+
         let metrics = DailyMetrics(
             date: simple.date,
             sleepScore: sleepScore,
             recoveryScore: simple.recovery ?? 0,
             strainScore: simple.strain,
-            
+
             // Sleep Metrics
             sleepDuration: (simple.sleepDuration ?? 0) * 3600,
             restorativeSleepPercentage: simple.restorativeSleepPercentage ?? 0,
@@ -446,33 +548,38 @@ class DashboardViewModel: ObservableObject {
             timeInBed: (simple.timeInBed ?? 0) * 3600,
             sleepDebt: (simple.sleepDebt ?? 0) * 3600,
             respiratoryRate: simple.respiratoryRate ?? simple.baselineMetrics?.respiratoryRateBaseline ?? 14.0,
-            
+
             // Activity Metrics
             calories: Int(simple.activeCalories ?? 0),
             steps: simple.steps ?? 0,
             averageHeartRate: Int(simple.averageHeartRate ?? simple.restingHeartRate ?? 60),
             restingHeartRate: Int(simple.restingHeartRate ?? 60),
             vo2Max: simple.vo2Max ?? 0,
-            
+
             // ✨ Stress Metrics (from persisted data!)
             currentStress: currentStress,
             stressHistory: stressHistory,
-            
+
             // Activities
             activities: allActivities,
-            
-            // Health Monitor
-            healthMetricsInRange: calculateMetricsInRange(simple),
-            totalHealthMetrics: 5
+
+            // Health Monitor — total is dynamic; HRV/RHR only counted once baselines exist
+            healthMetricsInRange: healthCounts.inRange,
+            totalHealthMetrics: healthCounts.total
         )
         
-        DataSharingManager.shared.saveMetrics(
-            recovery: simple.recovery ?? 0,
-            strain: simple.strain,
-            exertion: nil // Add exertion if you track it
-        )
-        
+        // Only today's numbers go to the widget and watch. Browsing a past day on the
+        // dashboard must not overwrite them.
+        if Calendar.current.isDateInToday(simple.date) {
+            shareToWidgetAndWatch(simple, sleepScore: sleepScore)
+        }
+
         return metrics
+    }
+
+    private func shareToWidgetAndWatch(_ simple: SimpleDailyMetrics, sleepScore: Double) {
+        // Same path every sync uses; identical pushes moments apart are skipped there
+        PhoneConnectivityManager.shared.pushToday(simple)
     }
 
     /// ✨ Convert persisted StressReading objects to StressDataPoint for UI
@@ -494,79 +601,51 @@ class DashboardViewModel: ObservableObject {
 
     /// Improved sleep score calculation using multiple factors
     private func calculateSleepScore(_ metrics: SimpleDailyMetrics) -> Double {
-        guard let duration = metrics.sleepDuration else { return 0 }
-        
-        var score = 0.0
-        let weights: [String: Double] = [
-            "duration": 0.4,
-            "efficiency": 0.3,
-            "restorative": 0.2,
-            "consistency": 0.1
-        ]
-        
-        // Duration score (optimal: 7-9 hours)
-        let durationScore: Double
-        if duration >= 7 && duration <= 9 {
-            durationScore = 100
-        } else if duration < 7 {
-            durationScore = max(0, (duration / 7.0) * 100)
-        } else {
-            durationScore = max(60, 100 - ((duration - 9) * 10))
-        }
-        score += durationScore * weights["duration"]!
-        
-        // Efficiency score
-        let efficiencyScore = metrics.sleepEfficiency ?? 70
-        score += efficiencyScore * weights["efficiency"]!
-        
-        // Restorative sleep score
-        let restorativeScore = min(100, (metrics.restorativeSleepPercentage ?? 25) * 2.5)
-        score += restorativeScore * weights["restorative"]!
-        
-        // Consistency score
-        let consistencyScore = metrics.sleepConsistency ?? 50
-        score += consistencyScore * weights["consistency"]!
-        
-        return min(100, max(0, score))
+        SleepScoreCalculator.score(for: metrics)
     }
 
-    /// Improved metrics in range calculation
-    private func calculateMetricsInRange(_ metrics: SimpleDailyMetrics) -> Int {
+    /// Returns (inRange, total) where `total` only includes metrics that can actually be
+    /// evaluated right now.  HRV and RHR require a personal baseline; they are excluded
+    /// from the denominator until enough historical data exists (typically 7+ days).
+    private func calculateMetricsInRange(_ metrics: SimpleDailyMetrics) -> (inRange: Int, total: Int) {
         var inRange = 0
-        
-        // 1. Check HRV (within 15% of baseline)
+        var total = 0  // Only metrics that were actually measured count
+
+        // 1. HRV — higher is always better; only out of range if > 15% BELOW baseline.
+        //    Requires a personal baseline; skip entirely when none exists yet.
         if let hrv = metrics.hrvAverage,
            let baseline = metrics.baselineMetrics?.hrvBaseline {
-            let percentDiff = abs(hrv - baseline) / baseline
-            if percentDiff < 0.15 {
-                inRange += 1
-            }
+            total += 1
+            if Self.hrvInRange(hrv, baseline: baseline) { inRange += 1 }
         }
-        
-        // 2. Check RHR (within 5 bpm of baseline)
+
+        // 2. RHR — lower is always fine; only out of range when elevated.
+        //    Requires a personal baseline; skip entirely when none exists yet.
         if let rhr = metrics.restingHeartRate,
            let baseline = metrics.baselineMetrics?.rhrBaseline {
-            if abs(rhr - baseline) < 5 {
-                inRange += 1
-            }
+            total += 1
+            if Self.restingHRInRange(rhr, baseline: baseline) { inRange += 1 }
         }
-        
-        // 3. Check Sleep Duration (7+ hours)
-        if let sleep = metrics.sleepDuration, sleep >= 7 {
-            inRange += 1
+
+        // 3. Sleep Duration (7+ hours)
+        if let sleep = metrics.sleepDuration, sleep > 0 {
+            total += 1
+            if sleep >= 7 { inRange += 1 }
         }
-        
-        // 4. Check Recovery (70%+ is good)
-        if let recovery = metrics.recovery, recovery >= 70 {
-            inRange += 1
+
+        // 4. Recovery (green zone)
+        if let recovery = metrics.recovery {
+            total += 1
+            if recovery >= AppConstants.Recovery.excellentMin { inRange += 1 }
         }
-        
-        // 5. Check Strain (not overtraining - below 18)
-        if metrics.strain < 18 {
-            inRange += 1
+
+        // 5. Strain (below the high-load limit) — only on days the watch recorded something
+        if Self.hasWearData(metrics) {
+            total += 1
+            if metrics.strain < Self.highStrainLimit { inRange += 1 }
         }
-        
-        return inRange
+
+        return (inRange, total)
     }
     
     private func convertWorkoutsToActivities(_ workouts: [WorkoutSummary]) -> [Activity] {
@@ -602,35 +681,242 @@ class DashboardViewModel: ObservableObject {
         }
     }
     
-    private func convertToWeekData(_ weekMetrics: [SimpleDailyMetrics]) -> StrainRecoveryWeekData {
-        let dayData = weekMetrics.map { metrics in
-            StrainRecoveryWeekData.DayData(
-                date: metrics.date,
-                strain: metrics.strain,
-                recovery: metrics.recovery ?? 0
+    /// Always 7 days ending on `endDate`; days with nothing stored are left empty so the
+    /// chart shows a gap instead of skipping or zeroing them.
+    private func convertToWeekData(_ weekMetrics: [SimpleDailyMetrics], endingOn endDate: Date) -> StrainRecoveryWeekData {
+        let byDay = Dictionary(weekMetrics.map { ($0.date.startOfDay, $0) }, uniquingKeysWith: { first, _ in first })
+        let dayData = (0..<7).reversed().map { offset -> StrainRecoveryWeekData.DayData in
+            let date = Calendar.current.date(byAdding: .day, value: -offset, to: endDate.startOfDay)!
+            let metrics = byDay[date]
+            return StrainRecoveryWeekData.DayData(
+                date: date,
+                strain: metrics?.strain,
+                recovery: metrics?.recovery
             )
         }
-        
+
         return StrainRecoveryWeekData(weekDays: dayData)
     }
-    
-    private static func generateDetailedMetrics(from metrics: DailyMetrics) -> [HealthMetric] {
-        return [
-            .steps(value: metrics.steps, baseline: 7332),
-            .restingHeartRate(value: metrics.restingHeartRate, baseline: 49),
-            .calories(value: metrics.calories, baseline: 2786),
-            .hoursOfSleep(value: metrics.sleepDuration, baseline: 7 * 3600 + 48 * 60),
-            .restorativeSleep(value: metrics.restorativeSleepPercentage, baseline: 39),
-            .respiratoryRate(value: metrics.respiratoryRate, baseline: 14.3),
-            .sleepEfficiency(value: metrics.sleepEfficiency, baseline: 86),
-            .sleepConsistency(value: metrics.sleepConsistency, baseline: 69),
-            .timeInBed(value: metrics.timeInBed, baseline: 9 * 3600 + 45 * 60),
-            .sleepDebt(value: metrics.sleepDebt, baseline: 44 * 60),
-            .vo2Max(value: metrics.vo2Max, baseline: 60),
-            .averageHeartRate(value: metrics.averageHeartRate, baseline: 68)
-        ]
+
+    private func buildSleepWeekData(_ weekMetrics: [SimpleDailyMetrics]) -> [SleepWeekEntry] {
+        weekMetrics.compactMap { m in
+            guard let slept = m.sleepDuration, slept > 0 else { return nil }
+            return SleepWeekEntry(
+                date: m.date,
+                hoursSlept: slept,
+                hoursNeeded: SleepWeekEntry.sleepNeeded(debt: m.sleepDebt ?? 0, strain: m.strain)
+            )
+        }
     }
     
+    /// "My Dashboard" rows: the day's value next to your average over the stored days
+    /// before it (up to 4 weeks). Missing values show "--" rather than a made-up number.
+    private static func generateDetailedMetrics(from day: SimpleDailyMetrics, history: [SimpleDailyMetrics]) -> [HealthMetric] {
+        func average(_ value: (SimpleDailyMetrics) -> Double?) -> Double? {
+            let values = history.compactMap(value)
+            return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        }
+        func positive(_ value: Double?) -> Double? { value.flatMap { $0 > 0 ? $0 : nil } }
+        // Sleep fields only mean something on days with recorded sleep
+        func sleepField(_ m: SimpleDailyMetrics, _ value: Double?) -> Double? {
+            (m.sleepDuration ?? 0) > 0 ? value : nil
+        }
+
+        let integer: (Double) -> String = { "\(Int($0.rounded()))" }
+        let oneDecimal: (Double) -> String = { String(format: "%.1f", $0) }
+        let percent: (Double) -> String = { "\(Int($0.rounded()))%" }
+        let hoursMinutes: (Double) -> String = { hours in
+            let totalMinutes = Int((hours * 60).rounded())
+            return "\(totalMinutes / 60):\(String(format: "%02d", totalMinutes % 60))"
+        }
+
+        typealias Field = (SimpleDailyMetrics) -> Double?
+        let rows: [(name: String, icon: String, field: Field, format: (Double) -> String, higherIsBetter: Bool)] = [
+            ("Steps", "figure.walk", { $0.steps.map(Double.init) }, integer, true),
+            ("Resting Heart Rate", "heart.circle.fill", { positive($0.restingHeartRate) }, integer, false),
+            ("Calories", "flame.fill", { $0.activeCalories }, integer, true),
+            ("Hours of Sleep", "moon.stars.fill", { positive($0.sleepDuration) }, hoursMinutes, true),
+            ("Restorative Sleep (%)", "moon.circle.fill", { sleepField($0, $0.restorativeSleepPercentage) }, percent, true),
+            ("Respiratory Rate", "lungs.fill", { positive($0.respiratoryRate) }, oneDecimal, false),
+            ("Sleep Efficiency", "chart.bar.fill", { sleepField($0, $0.sleepEfficiency) }, percent, true),
+            ("Sleep Consistency", "circle.hexagonpath.fill", { sleepField($0, $0.sleepConsistency) }, percent, true),
+            ("Time in Bed", "bed.double.fill", { sleepField($0, $0.timeInBed) }, hoursMinutes, true),
+            ("Sleep Debt", "moon.zzz.fill", { $0.sleepDebt }, hoursMinutes, false),
+            ("VO₂ Max", "wind", { positive($0.vo2Max) }, integer, true),
+            ("Average Heart Rate", "heart.fill", { positive($0.averageHeartRate) }, integer, false)
+        ]
+
+        return rows.map { row in
+            let value = row.field(day)
+            let baseline = average(row.field)
+            var trend: HealthMetric.Trend = .stable
+            if let value, let baseline, baseline > 0 {
+                let change = (value - baseline) / baseline
+                if change > 0.02 {
+                    trend = .up(isPositive: row.higherIsBetter)
+                } else if change < -0.02 {
+                    trend = .down(isPositive: !row.higherIsBetter)
+                }
+            }
+            return HealthMetric(
+                name: row.name,
+                value: value.map(row.format) ?? "--",
+                comparisonValue: baseline.map(row.format) ?? "",
+                trend: trend,
+                icon: row.icon
+            )
+        }
+    }
+    
+    /// Builds exactly the 5 `HealthMetric` rows that mirror `calculateMetricsInRange`.
+    ///
+    /// Rules that MUST match `calculateMetricsInRange` exactly:
+    ///  - HRV/RHR: only evaluated when a real baseline exists (no fallback constants).
+    ///    If baseline is absent, the row shows neutral (.stable) — identical to how
+    ///    calculateMetricsInRange skips the metric via `if let baseline`.
+    ///  - HRV is one-sided: above baseline is always good; only flag if > 15% BELOW.
+    ///  - Sleep ≥ 7 h, Recovery in the green zone, Strain below `highStrainLimit` need no baseline.
+    private static func generateHealthMonitorMetrics(from simple: SimpleDailyMetrics) -> [HealthMetric] {
+        var result: [HealthMetric] = []
+
+        // 1. HRV Average
+        //    Higher is always better — only out of range if significantly below baseline.
+        //    Requires a real baseline; shows neutral when none is available yet.
+        if let hrv = simple.hrvAverage, hrv > 0 {
+            if let baseline = simple.baselineMetrics?.hrvBaseline {
+                result.append(HealthMetric(
+                    name: "HRV Average",
+                    value: "\(Int(hrv.rounded())) ms",
+                    comparisonValue: "/ \(Int(baseline.rounded())) ms",
+                    trend: monitorTrend(value: hrv, baseline: baseline, inRange: hrvInRange(hrv, baseline: baseline)),
+                    icon: "waveform.path.ecg"
+                ))
+            } else {
+                result.append(HealthMetric(
+                    name: "HRV Average",
+                    value: "\(Int(hrv)) ms",
+                    comparisonValue: "no baseline yet",
+                    trend: .stable,
+                    icon: "waveform.path.ecg"
+                ))
+            }
+        } else {
+            result.append(HealthMetric(
+                name: "HRV Average",
+                value: "--",
+                comparisonValue: "No data",
+                trend: .stable,
+                icon: "waveform.path.ecg"
+            ))
+        }
+
+        // 2. Resting Heart Rate — lower is fine; only flagged when elevated.
+        //    Requires a real baseline; shows neutral when none is available yet.
+        if let rhr = simple.restingHeartRate, rhr > 0 {
+            if let baseline = simple.baselineMetrics?.rhrBaseline {
+                result.append(HealthMetric(
+                    name: "Resting Heart Rate",
+                    value: "\(Int(rhr.rounded())) bpm",
+                    comparisonValue: "/ \(Int(baseline.rounded())) bpm",
+                    trend: monitorTrend(value: rhr, baseline: baseline, inRange: restingHRInRange(rhr, baseline: baseline)),
+                    icon: "heart.circle.fill"
+                ))
+            } else {
+                result.append(HealthMetric(
+                    name: "Resting Heart Rate",
+                    value: "\(Int(rhr)) bpm",
+                    comparisonValue: "no baseline yet",
+                    trend: .stable,
+                    icon: "heart.circle.fill"
+                ))
+            }
+        } else {
+            result.append(HealthMetric(
+                name: "Resting Heart Rate",
+                value: "--",
+                comparisonValue: "No data",
+                trend: .stable,
+                icon: "heart.circle.fill"
+            ))
+        }
+
+        // 3. Sleep Duration — 7+ hours (no baseline needed)
+        if let sleepHours = simple.sleepDuration, sleepHours > 0 {
+            let sleepH = Int(sleepHours)
+            let sleepM = Int((sleepHours - Double(sleepH)) * 60)
+            result.append(HealthMetric(
+                name: "Sleep Duration",
+                value: "\(sleepH):\(String(format: "%02d", sleepM))",
+                comparisonValue: "/ 7:00 h",
+                trend: sleepHours >= 7 ? .up(isPositive: true) : .down(isPositive: false),
+                icon: "moon.stars.fill"
+            ))
+        } else {
+            result.append(HealthMetric(name: "Sleep Duration", value: "--", comparisonValue: "No data", trend: .stable, icon: "moon.stars.fill"))
+        }
+
+        // 4. Recovery Score — green zone (no baseline needed)
+        let recoveryTarget = AppConstants.Recovery.excellentMin
+        if let recovery = simple.recovery {
+            result.append(HealthMetric(
+                name: "Recovery Score",
+                value: "\(Int(recovery))%",
+                comparisonValue: "/ \(Int(recoveryTarget))%",
+                trend: recovery >= recoveryTarget ? .up(isPositive: true) : .down(isPositive: false),
+                icon: "bolt.heart.fill"
+            ))
+        } else {
+            result.append(HealthMetric(name: "Recovery Score", value: "--", comparisonValue: "No data", trend: .stable, icon: "bolt.heart.fill"))
+        }
+
+        // 5. Daily Strain — below the high-load limit (no baseline needed)
+        if hasWearData(simple) {
+            let strain = simple.strain
+            result.append(HealthMetric(
+                name: "Daily Strain",
+                value: String(format: "%.1f", strain),
+                comparisonValue: "< \(Int(highStrainLimit))",
+                // Arrow is relative to the limit: below it (good) or above it (high load)
+                trend: strain < highStrainLimit ? .down(isPositive: true) : .up(isPositive: false),
+                icon: "flame.fill"
+            ))
+        } else {
+            result.append(HealthMetric(name: "Daily Strain", value: "--", comparisonValue: "No data", trend: .stable, icon: "flame.fill"))
+        }
+
+        return result
+    }
+
+    /// Daily strain at or above this counts as a high training load in the Health Monitor.
+    static let highStrainLimit: Double = 15
+
+    /// HRV is only a concern when it drops: out of range more than 15% below your average.
+    static func hrvInRange(_ hrv: Double, baseline: Double) -> Bool {
+        hrv >= baseline * 0.85
+    }
+
+    /// Resting HR is only a concern when it rises: a lower rate than usual is good, so
+    /// it's out of range only when more than 5% (about 3 bpm) above your average.
+    static func restingHRInRange(_ rhr: Double, baseline: Double) -> Bool {
+        rhr <= baseline * 1.05
+    }
+
+    /// The arrow points the way the value actually moved; its color says whether that's
+    /// in range. Values within 1% of the average show no arrow.
+    private static func monitorTrend(value: Double, baseline: Double, inRange: Bool) -> HealthMetric.Trend {
+        guard baseline > 0, abs(value - baseline) / baseline >= 0.01 else {
+            return inRange ? .stable : .up(isPositive: false)
+        }
+        return value > baseline ? .up(isPositive: inRange) : .down(isPositive: inRange)
+    }
+
+    /// True when the watch recorded anything for the day. Strain is 0 both on a rest day
+    /// and when there's no data at all, so it only counts when something else exists.
+    private static func hasWearData(_ metrics: SimpleDailyMetrics) -> Bool {
+        metrics.sleepDuration != nil || metrics.recovery != nil || metrics.hrvAverage != nil
+            || metrics.restingHeartRate != nil || !metrics.workouts.isEmpty
+    }
+
     // MARK: - Debug Methods
     
     /// Debug info about stress data freshness

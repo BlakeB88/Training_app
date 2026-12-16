@@ -167,17 +167,19 @@ struct StrainRecoveryWeekData: Identifiable {
     struct DayData: Identifiable {
         let id = UUID()
         let date: Date
-        let strain: Double
-        let recovery: Double
-        
+        /// Nil when nothing is stored for the day, so the chart leaves a gap.
+        let strain: Double?
+        /// Nil when the day has no recovery score.
+        let recovery: Double?
+
         var dayLabel: String {
             let formatter = DateFormatter()
             formatter.dateFormat = "EEE d"
             return formatter.string(from: date)
         }
-        
+
         var recoveryZone: RecoveryZone {
-            switch recovery {
+            switch recovery ?? 50 {
             case 67...100: return .green
             case 34..<67: return .yellow
             case 0..<34: return .red

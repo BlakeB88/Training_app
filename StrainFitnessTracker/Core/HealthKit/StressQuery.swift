@@ -217,7 +217,7 @@ class StressQuery {
             let query = HKSampleQuery(
                 sampleType: .workoutType(),
                 predicate: predicate,
-                limit: 1,
+                limit: HKObjectQueryNoLimit,
                 sortDescriptors: nil
             ) { _, samples, error in
                 if let error = error {
@@ -225,7 +225,8 @@ class StressQuery {
                     return
                 }
                 
-                let hasWorkout = !(samples?.isEmpty ?? true)
+                // Workouts the user removed don't count
+                let hasWorkout = !(samples as? [HKWorkout] ?? []).excludingRemoved().isEmpty
                 continuation.resume(returning: hasWorkout)
             }
             
@@ -249,7 +250,7 @@ class StressQuery {
                     return
                 }
                 
-                let workouts = samples as? [HKWorkout] ?? []
+                let workouts = (samples as? [HKWorkout] ?? []).excludingRemoved()
                 continuation.resume(returning: workouts)
             }
             
