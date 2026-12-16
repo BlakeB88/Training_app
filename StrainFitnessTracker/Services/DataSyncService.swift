@@ -28,6 +28,7 @@ class DataSyncService: ObservableObject {
     private let stressQuery: StressQuery
     private let cnsQuery: CNSQuery
     private let cnsStore = CNSStore.shared
+    private let illnessStore = IllnessStore.shared
 
     private let userDefaults = UserDefaults.standard
     private let lastSyncKey = "lastSyncDate"
@@ -41,7 +42,8 @@ class DataSyncService: ObservableObject {
     /// v4: scoring only — robust log-space baselines, smoothed HRV, recalibrated so a
     ///     typical day scores ~60.
     /// v5: scoring only — stores the smoothed HRV so factor cards can explain their score.
-    static let recoveryAlgorithmVersion = 5
+    /// v6: scoring only — daily strain combines workouts by adding their loads.
+    static let recoveryAlgorithmVersion = 6
     /// The last version that changed what is fetched from HealthKit. History already at
     /// or past it only needs rescoring from stored data (seconds, no HealthKit queries).
     private static let lastInputChangeVersion = 3
@@ -96,7 +98,8 @@ class DataSyncService: ObservableObject {
             
             let metrics = try await fetchEnhancedDailyMetrics(for: today, forceRefresh: forceRefresh)
             try repository.saveDailyMetrics(metrics)
-            
+            PhoneConnectivityManager.shared.pushToday(metrics)
+
             updateLastSyncDate()
             print("✅ Quick sync completed successfully")
         } catch {
@@ -129,7 +132,8 @@ class DataSyncService: ObservableObject {
                 
                 let metrics = try await fetchEnhancedDailyMetrics(for: currentDate, forceRefresh: forceRefresh)
                 try repository.saveDailyMetrics(metrics)
-                
+                PhoneConnectivityManager.shared.pushToday(metrics) // ignores past days
+
                 currentDate = Calendar.current.date(byAdding: .day, value: 1, to: currentDate)!
             }
             
@@ -234,6 +238,7 @@ class DataSyncService: ObservableObject {
         let historyStart = calendar.date(byAdding: .day, value: -RecoveryBaselines.windowDays, to: firstDay)!
         
         print("🔁 Recovery scoring v\(Self.recoveryAlgorithmVersion) — rescoring stored history...")
+        recombineStoredStrain(from: historyStart, to: today)
         guard let history = try? repository.fetchDailyMetrics(from: historyStart, to: today) else { return false }
         
         let updates = history
@@ -260,6 +265,26 @@ class DataSyncService: ObservableObject {
         return true
     }
     
+    /// Recomputes each stored day's total strain from its saved workout strains, so a
+    /// change to how workouts combine applies to history without re-reading HealthKit.
+    private func recombineStoredStrain(from startDate: Date, to endDate: Date) {
+        guard let days = try? repository.fetchDailyMetrics(from: startDate, to: endDate) else { return }
+        var updated = 0
+        for day in days where !day.workouts.isEmpty {
+            let strain = StrainCalculator.combineWorkoutStrains(day.workouts.map(\.strain))
+            guard abs(strain - day.strain) > 0.001 else { continue }
+            var recombined = day
+            recombined.strain = strain
+            do {
+                try repository.saveDailyMetrics(recombined)
+                updated += 1
+            } catch {
+                print("⚠️ Couldn't update strain for \(day.date.formatted(.dateTime.month().day())): \(error.localizedDescription)")
+            }
+        }
+        print("🔁 Recombined strain for \(updated) days")
+    }
+
     /// Prints the rebuild status and recovery diagnostics for stored history.
     func logRecoveryDiagnostics() {
         let today = Date().startOfDay
@@ -289,7 +314,8 @@ class DataSyncService: ObservableObject {
             
             let metrics = try await fetchEnhancedDailyMetrics(for: date, forceRefresh: forceRefresh)
             try repository.saveDailyMetrics(metrics)
-            
+            PhoneConnectivityManager.shared.pushToday(metrics) // ignores past days
+
             lastSyncDate = Date()
             print("✅ Sync completed successfully")
             
@@ -373,11 +399,12 @@ class DataSyncService: ObservableObject {
         
         // Get heart rate profile for strain calculation
         let restingHR = try await healthKitManager.fetchRestingHeartRate(for: date) ?? 60.0
-        let hrProfile = HeartRateProfileService.shared.makeProfile(restingHeartRate: restingHR)
-        
-        // Create workout summaries
+
+        // Create workout summaries. Each workout keeps the profile it was first scored
+        // with, so its strain only changes when the workout's own data changes.
         var workoutSummaries: [WorkoutSummary] = []
         for hkWorkout in hkWorkouts {
+            let hrProfile = HeartRateProfileService.shared.profile(forWorkout: hkWorkout.uuid, restingHeartRate: restingHR)
             let summary = try await createWorkoutSummary(hkWorkout, hrProfile: hrProfile)
             workoutSummaries.append(summary)
         }
@@ -502,6 +529,15 @@ class DataSyncService: ObservableObject {
         )
         scoreCNS(for: metrics)
 
+        // 12. Illness early-warning — also kept in its own store
+        await fetchIllnessInputs(
+            for: metrics,
+            window: overnightWindow,
+            awakeMinutes: hasSleep ? sleepData.awakeDuration / 60 : nil,
+            hasSleep: hasSleep
+        )
+        let illnessResult = scoreIllness(for: date)
+
         metrics.lastUpdated = Date()
 
         print("✅ Enhanced metrics fetched successfully")
@@ -512,6 +548,7 @@ class DataSyncService: ObservableObject {
             previousMetrics: previousMetrics,
             updatedMetrics: metrics
         )
+        sendIllnessNotificationIfNeeded(illnessResult, for: date, sleepEnd: metrics.sleepEnd)
 
         return metrics
     }
@@ -593,7 +630,7 @@ class DataSyncService: ObservableObject {
     // MARK: - CNS Readiness
 
     /// Bump to refetch CNS inputs for recent history (e.g. after adding a signal).
-    private static let cnsBackfillVersion = 1
+    private static let cnsBackfillVersion = 2  // v2: wrist temperature query fixed
     private let cnsBackfillVersionKey = "cnsBackfillVersion"
     /// Enough history for 28-day baselines plus the 7-day HRV stability window.
     private static let cnsHistoryDays = 35
@@ -604,12 +641,13 @@ class DataSyncService: ObservableObject {
         for date: Date,
         window: (start: Date, end: Date),
         deepSleepHours: Double?,
-        hasSleep: Bool
+        hasSleep: Bool,
+        force: Bool = false
     ) async {
         let calendar = Calendar.current
         let day = date.startOfDay
         let recentCutoff = calendar.date(byAdding: .day, value: -3, to: Date().startOfDay)!
-        guard cnsStore.record(for: day)?.inputsFetchedAt == nil || day >= recentCutoff else { return }
+        guard force || cnsStore.record(for: day)?.inputsFetchedAt == nil || day >= recentCutoff else { return }
 
         // RMSSD and temperature only make sense inside a real sleep window
         let rmssd = hasSleep ? ((try? await cnsQuery.fetchOvernightRMSSD(from: window.start, to: window.end)) ?? nil) : nil
@@ -634,7 +672,7 @@ class DataSyncService: ObservableObject {
             record.lateCaffeine = caffeine
             record.inputsFetchedAt = Date()
         }
-        print("  🧠 CNS inputs: RMSSD \(rmssd.map { String(format: "%.0f", $0) } ?? "–") ms, deep \(deepSleepHours.map { String(format: "%.1f", $0) } ?? "–") h")
+        print("  🧠 CNS inputs: RMSSD \(rmssd.map { String(format: "%.0f", $0) } ?? "–") ms, deep \(deepSleepHours.map { String(format: "%.1f", $0) } ?? "–") h, wrist temp \(temperature.map { String(format: "%.2f °C", $0) } ?? "–")")
     }
 
     /// Scores the CNS readiness of `metrics`' day and stores the result.
@@ -697,7 +735,8 @@ class DataSyncService: ObservableObject {
                 for: metrics.date,
                 window: window,
                 deepSleepHours: hasSleep ? (sleepData?.deepSleepDuration ?? 0) / 3600 : nil,
-                hasSleep: hasSleep
+                hasSleep: hasSleep,
+                force: true
             )
         }
         for metrics in days {
@@ -705,6 +744,142 @@ class DataSyncService: ObservableObject {
         }
         userDefaults.set(Self.cnsBackfillVersion, forKey: cnsBackfillVersionKey)
         print("✅ CNS backfill complete")
+    }
+
+    // MARK: - Illness Early-Warning
+
+    /// Bump to refetch illness inputs for recent history (e.g. after adding a signal).
+    private static let illnessBackfillVersion = 2  // v2: wrist temperature query fixed
+    private let illnessBackfillVersionKey = "illnessBackfillVersion"
+    private let illnessNotifiedDayKey = "illnessNotifiedDay"
+    private let illnessNotifiedLevelKey = "illnessNotifiedLevel"
+    /// 28-night baseline plus the 2-night gap and a little slack.
+    private static let illnessHistoryDays = 32
+
+    /// Stores the night's illness signals. Vitals already on `metrics` are copied every
+    /// sync; the extra HealthKit queries (sleeping HR, SpO2) run once for past days and
+    /// again for the last 3 days, since late-syncing watch data can still arrive.
+    private func fetchIllnessInputs(
+        for metrics: SimpleDailyMetrics,
+        window: (start: Date, end: Date),
+        awakeMinutes: Double?,
+        hasSleep: Bool,
+        force: Bool = false
+    ) async {
+        let calendar = Calendar.current
+        let day = metrics.date.startOfDay
+        let recentCutoff = calendar.date(byAdding: .day, value: -3, to: Date().startOfDay)!
+        let existing = illnessStore.record(for: day)
+        let needsFetch = force || existing?.inputsFetchedAt == nil || day >= recentCutoff
+
+        var sleepingHR: (mean: Double, min: Double)?
+        var spo2: (mean: Double, min: Double)?
+        if needsFetch && hasSleep {
+            if let samples = try? await healthKitManager.fetchContinuousHeartRate(from: window.start, to: window.end),
+               !samples.isEmpty {
+                let rates = samples.map(\.heartRate).sorted()
+                // Lowest 10% average rather than a single minimum, which is often a glitch
+                let low = rates.prefix(max(1, rates.count / 10))
+                sleepingHR = (rates.reduce(0, +) / Double(rates.count), low.reduce(0, +) / Double(low.count))
+            }
+            spo2 = (try? await healthKitManager.fetchOxygenSaturation(from: window.start, to: window.end)) ?? nil
+        }
+
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: day)!
+        let priorStrain = (try? repository.fetchDailyMetrics(for: yesterday))?.strain
+
+        illnessStore.update(day) { record in
+            record.restingHR = metrics.restingHeartRate
+            record.hrv = metrics.hrvAverage
+            record.respiratoryRate = hasSleep ? metrics.respiratoryRate : nil
+            record.wristTemperature = cnsStore.record(for: day)?.wristTemperature
+            record.sleepEfficiency = metrics.sleepEfficiency
+            record.awakeMinutes = awakeMinutes
+            record.priorDayStrain = priorStrain
+            if needsFetch {
+                record.sleepingHRMean = sleepingHR?.mean
+                record.sleepingHRMin = sleepingHR?.min
+                record.spo2Mean = spo2?.mean
+                record.spo2Min = spo2?.min
+                record.inputsFetchedAt = Date()
+            }
+        }
+    }
+
+    /// Scores the illness risk of `date`'s night and stores the result.
+    @discardableResult
+    private func scoreIllness(for date: Date) -> IllnessResult? {
+        let day = date.startOfDay
+        guard let today = illnessStore.record(for: day) else { return nil }
+        let start = Calendar.current.date(byAdding: .day, value: -Self.illnessHistoryDays, to: day)!
+        let history = illnessStore.records(from: start, to: day).values.filter { $0.date < day }
+
+        let result = IllnessRiskCalculator.evaluate(today: today, history: Array(history))
+        illnessStore.update(day) { record in
+            record.score = result.score
+            record.level = result.level
+            record.contributors = result.contributors
+            record.signalsUsed = result.signalsUsed
+        }
+        let top = result.contributors.prefix(3).map { "\($0.kind.title) \($0.deltaText)" }.joined(separator: ", ")
+        let temp = today.wristTemperature.map { String(format: "%.2f °C", $0) } ?? "–"
+        print("  🤒 Illness risk \(day.formatted(.dateTime.month().day())): \(result.score.map { String(format: "%.0f", $0) } ?? "–") (\(result.level?.rawValue ?? "no baseline"), \(result.signalsUsed)/\(IllnessSignalKind.allCases.count) signals, temp \(temp)) \(top)")
+        return result
+    }
+
+    /// Notifies once per day, only for today, after waking, and only when the level
+    /// rises to Elevated or High (a later rise from Elevated to High notifies again).
+    private func sendIllnessNotificationIfNeeded(_ result: IllnessResult?, for date: Date, sleepEnd: Date?) {
+        guard Calendar.current.isDateInToday(date),
+              let result, let level = result.level, level >= .elevated,
+              let sleepEnd, sleepEnd <= Date() else { return }
+
+        let today = Date().startOfDay
+        let notifiedDay = userDefaults.object(forKey: illnessNotifiedDayKey) as? Date
+        let notifiedLevel = (userDefaults.string(forKey: illnessNotifiedLevelKey)).flatMap(IllnessRiskLevel.init(rawValue:))
+        if notifiedDay == today, let notifiedLevel, notifiedLevel >= level { return }
+
+        userDefaults.set(today, forKey: illnessNotifiedDayKey)
+        userDefaults.set(level.rawValue, forKey: illnessNotifiedLevelKey)
+        NotificationService.shared.notifyIllnessRisk(level: level, contributors: result.contributors)
+    }
+
+    /// Stores a symptom check-in from the phone or the watch. Symptoms don't change the
+    /// vitals score; they're shown next to it and kept as labels for later tuning.
+    func applySymptomCheck(_ check: IllnessSymptomCheck) {
+        illnessStore.update(check.date) { $0.symptoms = check }
+        let reported = check.reportedSymptoms.map(\.title).joined(separator: ", ")
+        print("🤒 Symptom check (\(check.source)) stored — \(check.feeling.title)\(reported.isEmpty ? "" : ": \(reported)")")
+    }
+
+    /// One-time fetch of illness inputs for stored history, so a baseline exists from the
+    /// first day the feature is used. Nights are then scored oldest first.
+    func backfillIllnessHistoryIfNeeded() async {
+        guard userDefaults.integer(forKey: illnessBackfillVersionKey) < Self.illnessBackfillVersion else { return }
+        let today = Date().startOfDay
+        let start = Calendar.current.date(byAdding: .day, value: -Self.illnessHistoryDays, to: today)!
+        guard let stored = try? repository.fetchDailyMetrics(from: start, to: today), !stored.isEmpty else { return }
+
+        print("🤒 Backfilling illness inputs for \(stored.count) days...")
+        let days = stored.sorted { $0.date < $1.date }
+        for metrics in days {
+            let sleepData = try? await healthKitManager.fetchMainSleep(for: metrics.date)
+            let hasSleep = (sleepData?.totalSleepDuration ?? 0) > 0
+            let window = sleepData.map { overnightWindow(for: metrics.date, sleepData: $0) }
+                ?? (metrics.date.startOfDay, Calendar.current.date(byAdding: .hour, value: 12, to: metrics.date.startOfDay)!)
+            await fetchIllnessInputs(
+                for: metrics,
+                window: window,
+                awakeMinutes: hasSleep ? (sleepData?.awakeDuration ?? 0) / 60 : nil,
+                hasSleep: hasSleep,
+                force: true
+            )
+        }
+        for metrics in days {
+            scoreIllness(for: metrics.date)
+        }
+        userDefaults.set(Self.illnessBackfillVersion, forKey: illnessBackfillVersionKey)
+        print("✅ Illness backfill complete")
     }
 
     // MARK: - ✅ NEW: Multi-Night Sleep Fetching
@@ -989,7 +1164,9 @@ class DataSyncService: ObservableObject {
         }
         
         return WorkoutSummary(
-            id: UUID(),
+            // The HealthKit UUID, so a stored summary can be traced back to its workout
+            // (e.g. to remove one recorded by accident)
+            id: workout.uuid,
             workoutType: workout.workoutActivityType,
             startDate: workout.startDate,
             endDate: effectiveEndDate,

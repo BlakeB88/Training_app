@@ -182,7 +182,7 @@ struct RecoveryBaselines {
     /// Drops values more than 3.5 robust standard deviations from the median
     /// (Iglewicz–Hoaglin). Unlike trimming at 3 SD on a skewed scale, this keeps
     /// genuinely good or bad nights and only removes glitches.
-    private static func robustFilter(_ values: [Double]) -> [Double] {
+    static func robustFilter(_ values: [Double]) -> [Double] {
         guard values.count >= 5 else { return values }
         let center = median(values)
         let mad = median(values.map { abs($0 - center) })

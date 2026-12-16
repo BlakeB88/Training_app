@@ -18,16 +18,29 @@ struct HealthMonitorCard: View {
         return Double(metricsInRange) / Double(totalMetrics)
     }
 
+    private var hasData: Bool { totalMetrics > 0 }
+
     private var statusText: String {
+        if !hasData { return "NO DATA YET" }
         if metricsInRange == totalMetrics { return "ALL IN RANGE" }
         else if fraction >= 0.6 { return "MOSTLY NORMAL" }
         else { return "NEEDS ATTENTION" }
     }
 
     private var statusColor: Color {
+        if !hasData { return .secondaryText }
         if fraction >= 0.8 { return .recoveryGreen }
         else if fraction >= 0.6 { return .warningOrange }
         else { return .stressHigh }
+    }
+
+    private var detailText: String {
+        hasData ? "\(metricsInRange) of \(totalMetrics) metrics in range" : "Wear your watch to sleep to check"
+    }
+
+    private var iconName: String {
+        if !hasData { return "shield" }
+        return fraction >= 0.8 ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
     }
 
     var body: some View {
@@ -38,7 +51,7 @@ struct HealthMonitorCard: View {
                     .fill(statusColor.opacity(0.15))
                     .frame(width: 52, height: 52)
 
-                Image(systemName: fraction >= 0.8 ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                Image(systemName: iconName)
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundColor(statusColor)
             }
@@ -54,7 +67,7 @@ struct HealthMonitorCard: View {
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(statusColor)
 
-                Text("\(metricsInRange) of \(totalMetrics) metrics in range")
+                Text(detailText)
                     .font(.system(size: 12))
                     .foregroundColor(.tertiaryText)
             }
@@ -89,8 +102,12 @@ struct HealthMonitorCard: View {
 // MARK: - Stress Monitor Card
 
 struct StressMonitorCard: View {
-    let currentStress: Double
+    /// Nil when there are no stress readings for the day.
+    let stress: Double?
+    /// Time of the latest reading, e.g. "3:40 PM".
     let lastUpdateTime: String
+
+    private var currentStress: Double { stress ?? 0 }
 
     var body: some View {
         HStack(spacing: 16) {
@@ -100,7 +117,7 @@ struct StressMonitorCard: View {
                     .fill(stressColor.opacity(0.15))
                     .frame(width: 52, height: 52)
 
-                Text(String(format: "%.1f", currentStress))
+                Text(stress.map { String(format: "%.1f", $0) } ?? "--")
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundColor(stressColor)
             }
@@ -116,7 +133,7 @@ struct StressMonitorCard: View {
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(stressColor)
 
-                Text(lastUpdateTime.isEmpty ? "Tap to view details" : "Updated \(lastUpdateTime)")
+                Text(stress == nil ? "No readings yet today" : (lastUpdateTime.isEmpty ? "Tap to view details" : "Updated \(lastUpdateTime)"))
                     .font(.system(size: 12))
                     .foregroundColor(.tertiaryText)
                     .lineLimit(1)
@@ -147,18 +164,21 @@ struct StressMonitorCard: View {
     }
 
     private var stressLevel: String {
+        if stress == nil { return "No data" }
         if currentStress < 1.0 { return "Low" }
         else if currentStress < 2.0 { return "Medium" }
         else { return "High" }
     }
 
     private var stressColor: Color {
+        if stress == nil { return .secondaryText }
         if currentStress < 1.0 { return .stressLow }
         else if currentStress < 2.0 { return .stressMedium }
         else { return .stressHigh }
     }
 
     private func barColor(for index: Int) -> Color {
+        if stress == nil { return .secondaryText.opacity(0.25) }
         let level = currentStress
         switch index {
         case 0: return level >= 0 ? (level < 1.0 ? stressColor : .stressLow.opacity(0.25)) : .stressLow.opacity(0.25)

@@ -69,7 +69,7 @@ struct CNSDashboardCard: View {
                 HStack(spacing: 0) {
                     quickStat(title: "HRV", value: record?.components?.hrvScore.map { "\(Int($0.rounded()))" } ?? "--")
                     Spacer()
-                    quickStat(title: "3-Day Load", value: record?.components?.neuralLoad.map { String(format: "%.0f", $0) } ?? "--")
+                    quickStat(title: "3-Day Load", value: score == nil ? "--" : record?.components?.neuralLoad.map { String(format: "%.0f", $0) } ?? "--")
                     Spacer()
                     quickStat(title: "Watch Check", value: record?.watchCheck == nil ? "Not yet" : "Done ✓")
                 }

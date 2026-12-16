@@ -62,6 +62,42 @@ final class HeartRateProfileService {
         return HeartRateProfile(maxHeartRate: maxHeartRate, restingHeartRate: restingHeartRate, age: age)
     }
 
+    // MARK: - Per-workout profiles
+
+    private static let workoutSnapshotsKey = "workoutHeartRateProfileSnapshots"
+    private let snapshotRetention: TimeInterval = 400 * 24 * 3600
+
+    /// The profile a workout is scored with, saved the first time the workout is seen.
+    /// Without this, a workout's strain drifts between syncs: the day's resting HR is an
+    /// average that changes as Health writes new readings, and automatic max HR rises
+    /// when a new workout peak is recorded. In manual mode the max HR you set is used,
+    /// so changing it on the Profile screen still updates past workouts.
+    func profile(forWorkout id: UUID, restingHeartRate: Double) -> HeartRateProfile {
+        refreshIfNeeded()
+        var snapshots = defaults.dictionary(forKey: Self.workoutSnapshotsKey) as? [String: [String: Double]] ?? [:]
+        let key = id.uuidString
+
+        let savedRestingHR: Double
+        let savedMaxHR: Double
+        if let saved = snapshots[key], let rhr = saved["rhr"], let max = saved["max"] {
+            savedRestingHR = rhr
+            savedMaxHR = max
+        } else {
+            let now = Date().timeIntervalSince1970
+            savedRestingHR = restingHeartRate
+            savedMaxHR = maxHeartRate
+            snapshots = snapshots.filter { now - ($0.value["t"] ?? now) < snapshotRetention }
+            snapshots[key] = ["rhr": savedRestingHR, "max": savedMaxHR, "t": now]
+            defaults.set(snapshots, forKey: Self.workoutSnapshotsKey)
+        }
+
+        return HeartRateProfile(
+            maxHeartRate: isAutomatic ? savedMaxHR : maxHeartRate,
+            restingHeartRate: savedRestingHR,
+            age: age
+        )
+    }
+
     /// Recomputes the automatic max HR at most once an hour (or immediately with `force`).
     func refreshIfNeeded(force: Bool = false) {
         guard isAutomatic else { return }

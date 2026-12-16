@@ -22,6 +22,7 @@ struct CNSReadinessView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         header
                         scoreSection
+                        IllnessBanner(date: Date())
                         if let check = viewModel.today?.watchCheck {
                             CNSWatchCheckCard(
                                 check: check,
@@ -34,7 +35,7 @@ struct CNSReadinessView: View {
                         } else {
                             watchCheckPrompt
                         }
-                        if let components = viewModel.components {
+                        if let components = viewModel.components, viewModel.score != nil {
                             factorsSection(components)
                         }
                         if viewModel.trend.count >= 2 {
@@ -46,9 +47,27 @@ struct CNSReadinessView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 100) // room for the tab bar
+                    .padding(.bottom, 8)
                 }
                 .refreshable { await viewModel.refresh() }
+
+                // Scrolled content fades out under the status bar instead of
+                // running into the clock (this screen hides the navigation bar)
+                GeometryReader { geometry in
+                    VStack(spacing: 0) {
+                        Color.appBackground
+                            .frame(height: geometry.safeAreaInsets.top)
+                        LinearGradient(
+                            colors: [Color.appBackground, Color.appBackground.opacity(0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 16)
+                        Spacer(minLength: 0)
+                    }
+                    .ignoresSafeArea(edges: .top)
+                }
+                .allowsHitTesting(false)
             }
             .navigationBarHidden(true)
             .sheet(isPresented: $showInfo) { infoSheet }
@@ -142,8 +161,10 @@ struct CNSReadinessView: View {
                     .font(.caption)
                     .foregroundColor(.secondaryText)
             }
+            Spacer(minLength: 0)
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.cardBackground)
         .cornerRadius(12)
     }

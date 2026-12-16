@@ -83,6 +83,7 @@ struct CNSCheckView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.yellow)
+            .foregroundStyle(.black)
         }
     }
 
@@ -233,7 +234,12 @@ struct CNSCheckView: View {
         }
 
         if WCSession.default.activationState == .activated {
-            // transferUserInfo is queued and delivered even if the iPhone is out of reach
+            // Send right away when the iPhone is reachable; transferUserInfo is the
+            // queued backup that still arrives later if it isn't. The iPhone keys the
+            // check by day, so receiving both is harmless.
+            if WCSession.default.isReachable {
+                WCSession.default.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+            }
             WCSession.default.transferUserInfo(payload)
         }
         UserDefaults.standard.set(Date(), forKey: CNSCheckView.lastCheckKey)

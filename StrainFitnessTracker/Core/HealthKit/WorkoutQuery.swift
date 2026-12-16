@@ -49,7 +49,7 @@ class WorkoutQuery {
                     return
                 }
                 
-                let workouts = samples as? [HKWorkout] ?? []
+                let workouts = (samples as? [HKWorkout] ?? []).excludingRemoved()
                 continuation.resume(returning: workouts)
             }
             
@@ -84,7 +84,7 @@ class WorkoutQuery {
                     return
                 }
                 
-                let workouts = samples as? [HKWorkout] ?? []
+                let workouts = (samples as? [HKWorkout] ?? []).excludingRemoved()
                 continuation.resume(returning: workouts)
             }
             
@@ -98,7 +98,7 @@ class WorkoutQuery {
             let query = HKSampleQuery(
                 sampleType: .workoutType(),
                 predicate: nil,
-                limit: 1,
+                limit: 20,
                 sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)]
             ) { _, samples, error in
                 if let error = error {
@@ -106,7 +106,8 @@ class WorkoutQuery {
                     return
                 }
                 
-                let workout = samples?.first as? HKWorkout
+                // Skip any the user removed
+                let workout = (samples as? [HKWorkout] ?? []).excludingRemoved().first
                 continuation.resume(returning: workout)
             }
             

@@ -82,6 +82,14 @@ struct ActivityCardView: View {
             navigationDestination
         }
     }
+
+    /// A close button for the detail sheet; the detail views are also pushed in
+    /// navigation stacks elsewhere, so they don't carry one themselves.
+    private var doneToolbar: some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button("Done") { showDetail = false }
+        }
+    }
     
     @ViewBuilder
     private var navigationDestination: some View {
@@ -93,18 +101,24 @@ struct ActivityCardView: View {
                     sleepDuration: activity.duration / 3600.0,
                     sleepData: sleepData
                 )
+                .toolbar { doneToolbar }
             }
         } else {
             NavigationStack {
                 // ✅ FIX: Use the actual workout from workoutDetails dictionary!
-                if let workout = workoutDetails[activity.id] {
-                    WorkoutDetailView(workout: workout)
-                } else {
-                    // Fallback if workout not found
-                    Text("Workout data not available")
-                        .foregroundColor(.secondaryText)
-                        .navigationTitle("Workout")
+                Group {
+                    if let workout = workoutDetails[activity.id] {
+                        WorkoutDetailView(workout: workout)
+                    } else {
+                        // Fallback if workout not found
+                        Text("Workout data not available")
+                            .foregroundColor(.secondaryText)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.appBackground)
+                            .navigationTitle("Workout")
+                    }
                 }
+                .toolbar { doneToolbar }
             }
         }
     }

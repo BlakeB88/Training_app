@@ -98,6 +98,13 @@ final class WorkoutCutoffManager: ObservableObject {
         saveRejected()
     }
 
+    /// Drops any pending prompt for a workout the user removed from the app.
+    func discardPending(forWorkout workoutId: UUID) {
+        guard pendingCutoffs.contains(where: { $0.workoutId == workoutId }) else { return }
+        pendingCutoffs.removeAll { $0.workoutId == workoutId }
+        savePending()
+    }
+
     // MARK: - Persistence
 
     private func remove(_ cutoff: PendingWorkoutCutoff) {

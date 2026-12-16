@@ -72,10 +72,47 @@ final class CNSQuery {
 
     // MARK: - Other signals
 
-    /// Mean sleeping wrist temperature (°C) in the window.
+    /// Sleeping wrist temperature (°C) for the night in the window.
+    ///
+    /// The watch writes one sample per night, usually after waking. Its start often
+    /// falls a little before the first "asleep" sample, so samples starting inside the
+    /// window would miss it. Instead this takes samples that overlap a widened window
+    /// and keeps the one that overlaps the sleep window most.
     func fetchWristTemperature(from start: Date, to end: Date) async throws -> Double? {
-        let values = try await fetchQuantities(.appleSleepingWristTemperature, unit: .degreeCelsius(), from: start, to: end)
-        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        guard let type = HKQuantityType.quantityType(forIdentifier: .appleSleepingWristTemperature) else { return nil }
+        let searchStart = start.addingTimeInterval(-6 * 3600)
+        let searchEnd = end.addingTimeInterval(3 * 3600)
+        let predicate = HKQuery.predicateForSamples(withStart: searchStart, end: searchEnd, options: [])
+
+        let samples: [HKQuantitySample] = try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: type,
+                predicate: predicate,
+                limit: HKObjectQueryNoLimit,
+                sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+            ) { _, samples, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: samples as? [HKQuantitySample] ?? [])
+                }
+            }
+            healthStore.execute(query)
+        }
+
+        func overlap(_ sample: HKQuantitySample) -> TimeInterval {
+            min(sample.endDate, end).timeIntervalSince(max(sample.startDate, start))
+        }
+        // A sample that doesn't overlap the sleep window at all belongs to another night,
+        // unless it's an instant sample (start == end) inside the widened search window.
+        let candidates = samples.filter { overlap($0) > 0 || $0.startDate == $0.endDate }
+        guard let best = candidates.max(by: { overlap($0) < overlap($1) }) else {
+            if !samples.isEmpty {
+                print("  🌡️ Wrist temp: \(samples.count) sample(s) near the night, none overlapping sleep \(start.formatted(date: .omitted, time: .shortened))–\(end.formatted(date: .omitted, time: .shortened))")
+            }
+            return nil
+        }
+        return best.quantity.doubleValue(for: .degreeCelsius())
     }
 
     /// Latest one-minute heart rate recovery (bpm drop) recorded in the range.

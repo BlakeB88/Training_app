@@ -29,6 +29,8 @@ struct RecoveryDetailView: View {
                 
                 // Main Recovery Score Card
                 mainRecoveryCard
+
+                IllnessBanner(date: selectedDate)
                 
                 // Recovery Components Breakdown
                 if let components = viewModel.recoveryComponents {
@@ -468,7 +470,7 @@ struct RecoveryDetailView: View {
             .buttonStyle(.plain)
             
             if isDateSelectorExpanded {
-                DatePicker("Date", selection: $selectedDate, displayedComponents: .date)
+                DatePicker("Date", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
                     .datePickerStyle(.graphical)
                     .padding()
                     .background(Color.cardBackground)

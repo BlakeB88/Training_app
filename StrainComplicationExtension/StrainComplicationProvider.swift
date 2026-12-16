@@ -25,51 +25,54 @@ struct StrainComplicationProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<StrainComplicationEntry>) -> Void) {
         print("🟡 [Complication] getTimeline() called — family: \(context.family)")
-        let currentEntry = getCurrentEntry()
-        print("🟡 [Complication] getTimeline() entry: hasData=\(currentEntry.hasData) R=\(currentEntry.recovery ?? -1) S=\(currentEntry.strain ?? -1)")
-        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: Date())!
-        let timeline = Timeline(entries: [currentEntry], policy: .after(nextUpdate))
-        completion(timeline)
-    }
-    
-    private func getCurrentEntry() -> StrainComplicationEntry {
-        print("🔧 [Complication] Fetching current entry...")
+        let now = Date()
+        let currentEntry = getCurrentEntry(at: now)
+        print("🟡 [Complication] getTimeline() entry: hasData=\(currentEntry.hasData) R=\(currentEntry.recovery ?? -1) S=\(currentEntry.strainRaw ?? -1)")
 
+        // Today's numbers are only today's: at midnight switch to "--" until the new day
+        // syncs, rather than showing yesterday's recovery as today's.
+        let midnight = Calendar.current.startOfDay(for: now.addingTimeInterval(24 * 3600))
+        let entries = [currentEntry, noDataEntry(at: midnight)]
+
+        // The watch app reloads the timeline as soon as new data arrives; this is only a
+        // fallback in case a delivery is missed.
+        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: now)!
+        completion(Timeline(entries: entries, policy: .after(min(nextUpdate, midnight))))
+    }
+
+    private func getCurrentEntry(at now: Date = Date()) -> StrainComplicationEntry {
         guard let sharedDefaults = UserDefaults(suiteName: groupID) else {
             print("⚠️ [Complication] Failed to access shared UserDefaults")
-            return noDataEntry()
+            return noDataEntry(at: now)
         }
 
-        let recovery  = sharedDefaults.double(forKey: "shared_recovery")
-        let strain    = sharedDefaults.double(forKey: "shared_strain")     // 0–100 %
+        // Only data synced today counts
+        guard let lastUpdate = sharedDefaults.object(forKey: "shared_last_update") as? Date,
+              Calendar.current.isDate(lastUpdate, inSameDayAs: now) else {
+            print("⚠️ [Complication] No data synced today")
+            return noDataEntry(at: now)
+        }
+
+        // 0 strain is a real value (nothing done yet today), not missing data
         let strainRaw = sharedDefaults.double(forKey: "shared_strain_raw") // 0–21
-        let lastUpdate = sharedDefaults.object(forKey: "shared_last_update") as? Date
+        let strainPercent = sharedDefaults.double(forKey: "shared_strain") // 0–100
+        // Older iPhone builds don't send the flag; fall back to "recovery above 0"
+        let recovery = sharedDefaults.double(forKey: "shared_recovery")
+        let hasRecovery = sharedDefaults.object(forKey: "shared_has_recovery") as? Bool ?? (recovery > 0)
 
-        print("📊 [Complication] Read values: R=\(recovery) S_pct=\(strain) S_raw=\(strainRaw)")
-
-        guard recovery > 0 || strain > 0, let updateDate = lastUpdate else {
-            print("⚠️ [Complication] No valid data found")
-            return noDataEntry()
-        }
-
-        let threeHoursAgo = Date().addingTimeInterval(-3 * 60 * 60)
-        if updateDate < threeHoursAgo {
-            print("⚠️ [Complication] Data is stale (updated \(updateDate.formatted()))")
-        }
-
-        print("✅ [Complication] Returning entry with data")
+        print("📊 [Complication] R=\(hasRecovery ? "\(recovery)" : "--") S_raw=\(strainRaw) (updated \(lastUpdate.formatted(date: .omitted, time: .shortened)))")
 
         return StrainComplicationEntry(
-            date: updateDate,
-            recovery:  recovery  > 0 ? Int(recovery.rounded())  : nil,
-            strain:    strain    > 0 ? Int(strain.rounded())    : nil,
-            strainRaw: strainRaw > 0 ? strainRaw               : nil,
-            exertion:  nil
+            date: now,
+            recovery: hasRecovery ? Int(recovery.rounded()) : nil,
+            strain: Int(strainPercent.rounded()),
+            strainRaw: strainRaw,
+            exertion: nil
         )
     }
 
-    private func noDataEntry() -> StrainComplicationEntry {
-        StrainComplicationEntry(date: Date(), recovery: nil, strain: nil, strainRaw: nil, exertion: nil)
+    private func noDataEntry(at date: Date = Date()) -> StrainComplicationEntry {
+        StrainComplicationEntry(date: date, recovery: nil, strain: nil, strainRaw: nil, exertion: nil)
     }
 }
 
@@ -80,7 +83,11 @@ struct StrainComplicationEntry: TimelineEntry {
     let strainRaw: Double? // 0–21 raw value (displayed as text, e.g. "12.7")
     let exertion: Int?
 
+    /// True once today has synced. Recovery can still be nil (no score yet) while
+    /// strain is known.
     var hasData: Bool {
-        recovery != nil && strain != nil
+        strainRaw != nil || recovery != nil
     }
+
+    var recoveryText: String { recovery.map { "\($0)%" } ?? "--" }
 }

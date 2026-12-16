@@ -8,14 +8,41 @@
 import SwiftUI
 
 struct MLPredictionView: View {
+    /// Bumped by the refresh button / pull-to-refresh to ask the card for a new prediction.
+    @State private var refreshToken = 0
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                RecoveryPredictionCard()
+        // Its own navigation container: this is a tab root, so without one the
+        // title and toolbar never appear.
+        NavigationStack {
+            ZStack {
+                Color.appBackground.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        RecoveryPredictionCard(refreshToken: refreshToken)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                }
+                .refreshable { refreshToken += 1 }
             }
-            .padding(.bottom, 120)
+            .navigationTitle("Prediction")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        refreshToken += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 20))
+                            .foregroundColor(.secondaryText)
+                    }
+                    .accessibilityLabel("Refresh prediction")
+                }
+            }
         }
-        .navigationTitle("AI Recovery Prediction")
     }
 }
 
@@ -23,6 +50,7 @@ struct MLPredictionView: View {
 // MARK: - Recovery Prediction Card (Upgraded WHOOP-style)
 
 struct RecoveryPredictionCard: View {
+    var refreshToken: Int = 0
 
     @StateObject private var trainer = OnDeviceMLTrainer.shared
     @State private var prediction: RecoveryPrediction?
@@ -53,12 +81,16 @@ struct RecoveryPredictionCard: View {
             modelInfoFooter()
         }
         .padding()
-        .background(Color(.secondarySystemBackground))
+        .background(Color.cardBackground)
         .cornerRadius(16)
         .onAppear {
             if trainer.hasTrainedModel() {
                 loadPrediction()
             }
+        }
+        .onChange(of: refreshToken) { _, _ in
+            guard !isLoading else { return }
+            loadPrediction()
         }
     }
 }
@@ -271,7 +303,7 @@ private extension RecoveryPredictionCard {
             Spacer()
         }
         .padding()
-        .background(Color(.tertiarySystemBackground))
+        .background(Color.secondaryCardBackground)
         .cornerRadius(10)
     }
 }
@@ -331,7 +363,7 @@ private extension RecoveryPredictionCard {
             }
         }
         .padding()
-        .background(Color(.tertiarySystemBackground))
+        .background(Color.secondaryCardBackground)
         .cornerRadius(12)
     }
 
@@ -399,8 +431,8 @@ private extension RecoveryPredictionCard {
             }
         }
         .padding(10)
-        .frame(minWidth: 90)
-        .background(Color(.secondarySystemBackground))
+        .frame(maxWidth: .infinity)
+        .background(Color.secondaryCardBackground)
         .cornerRadius(12)
     }
 }

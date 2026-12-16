@@ -95,9 +95,9 @@ struct RectangularComplicationView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.secondary)
 
-                    Text("\(entry.recovery ?? 0)%")
+                    Text(entry.recoveryText)
                         .font(.system(size: 26, weight: .bold, design: .rounded))
-                        .foregroundColor(recoveryGreen)
+                        .foregroundColor(entry.recovery == nil ? .secondary : recoveryGreen)
                         .minimumScaleFactor(0.8)
                         .lineLimit(1)
 
@@ -167,7 +167,7 @@ struct InlineComplicationView: View {
 
     var body: some View {
         if entry.hasData {
-            Text("R:\(entry.recovery ?? 0)%  S:\(formatStrain(entry.strainRaw))")
+            Text("R:\(entry.recoveryText)  S:\(formatStrain(entry.strainRaw))")
                 .font(.caption2)
         } else {
             Label("No data", systemImage: "bolt.heart.fill")

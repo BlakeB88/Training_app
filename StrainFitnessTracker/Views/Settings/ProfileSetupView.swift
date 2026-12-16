@@ -9,8 +9,12 @@ struct ProfileSetupView: View {
     @AppStorage(HeartRateProfileService.automaticMaxHeartRateKey) private var automaticMaxHR: Bool = true
     @State private var maxHRSource: String = ""
     @AppStorage("restingHeartRate") private var restingHeartRate: Int = 60
+    @AppStorage("userName") private var userName: String = ""
+    @FocusState private var focusedField: Field?
     
     @Environment(\.dismiss) private var dismiss
+
+    private enum Field { case name, weight }
     
     private let genders = ["Male", "Female", "Other"]
     
@@ -18,6 +22,12 @@ struct ProfileSetupView: View {
         Form {
             // Basic Info
             Section {
+                TextField("Name", text: $userName)
+                    .textContentType(.name)
+                    .textInputAutocapitalization(.words)
+                    .submitLabel(.done)
+                    .focused($focusedField, equals: .name)
+
                 Stepper("Age: \(userAge)", value: $userAge, in: 13...100)
                     .onChange(of: userAge) { refreshMaxHR() }
                 
@@ -30,28 +40,31 @@ struct ProfileSetupView: View {
                 Text("Basic Information")
             }
             
-            // Physical Metrics
+            // Physical Metrics — shown in imperial, saved in kg / cm
             Section {
                 HStack {
                     Text("Weight")
                     Spacer()
-                    TextField("Weight", value: $userWeight, format: .number)
+                    TextField("Weight", value: weightPounds, format: .number.precision(.fractionLength(0...1)))
                         .keyboardType(.decimalPad)
+                        .focused($focusedField, equals: .weight)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 80)
-                    Text("kg")
+                    Text("lb")
                         .foregroundColor(.secondary)
                 }
-                
+
                 HStack {
                     Text("Height")
                     Spacer()
-                    TextField("Height", value: $userHeight, format: .number)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 80)
-                    Text("cm")
-                        .foregroundColor(.secondary)
+                    Picker("Feet", selection: heightFeet) {
+                        ForEach(3...8, id: \.self) { Text("\($0) ft").tag($0) }
+                    }
+                    .labelsHidden()
+                    Picker("Inches", selection: heightInches) {
+                        ForEach(0...11, id: \.self) { Text("\($0) in").tag($0) }
+                    }
+                    .labelsHidden()
                 }
             } header: {
                 Text("Physical Metrics")
@@ -96,15 +109,57 @@ struct ProfileSetupView: View {
         .onAppear { refreshMaxHR() }
         .navigationTitle("Profile Setup")
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") {
+                    focusedField = nil
                     dismiss()
                 }
+            }
+            // The decimal pad has no return key, so give it a way to close
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { focusedField = nil }
             }
         }
     }
     
+    // MARK: - Imperial conversions (storage stays metric)
+
+    private static let poundsPerKilogram = 2.20462
+    private static let centimetersPerInch = 2.54
+
+    private var weightPounds: Binding<Double> {
+        Binding(
+            get: { (userWeight * Self.poundsPerKilogram * 10).rounded() / 10 },
+            set: { userWeight = $0 / Self.poundsPerKilogram }
+        )
+    }
+
+    /// Height in whole inches, rounded from the stored centimeters.
+    private var totalInches: Int {
+        Int((userHeight / Self.centimetersPerInch).rounded())
+    }
+
+    private func setHeight(feet: Int, inches: Int) {
+        userHeight = Double(feet * 12 + inches) * Self.centimetersPerInch
+    }
+
+    private var heightFeet: Binding<Int> {
+        Binding(
+            get: { totalInches / 12 },
+            set: { setHeight(feet: $0, inches: totalInches % 12) }
+        )
+    }
+
+    private var heightInches: Binding<Int> {
+        Binding(
+            get: { totalInches % 12 },
+            set: { setHeight(feet: totalInches / 12, inches: $0) }
+        )
+    }
+
     private func refreshMaxHR() {
         let service = HeartRateProfileService.shared
         service.refreshIfNeeded(force: true)

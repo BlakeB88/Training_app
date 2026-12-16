@@ -27,6 +27,20 @@ class WatchConnectivityManager: NSObject {
         print("⌚️ Watch WCSession activating, battery monitoring ON")
     }
 
+    /// Called when watchOS wakes the app in the background to deliver data from the
+    /// iPhone. Keeps the app running until everything pending has been received (and
+    /// the complication reloaded) — returning sooner lets watchOS suspend it first.
+    func handleBackgroundDelivery() async {
+        if WCSession.default.activationState != .activated {
+            activate()
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while (WCSession.default.activationState != .activated || WCSession.default.hasContentPending),
+              Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
     /// Ask the iPhone to immediately push its latest metrics.
     /// Uses sendMessage with a reply handler so we get a direct response
     /// rather than waiting for a queued updateApplicationContext.
@@ -111,6 +125,12 @@ extension WatchConnectivityManager: WCSessionDelegate {
         applyMetrics(applicationContext)
     }
 
+    // Complication transfers from the iPhone arrive here. They wake the app in the
+    // background so the watch face can refresh without the app being opened.
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        applyMetrics(userInfo)
+    }
+
     private func applyMetrics(_ dict: [String: Any]) {
         print("⌚️ [Watch] applyMetrics called with keys: \(dict.keys.sorted())")
 
@@ -131,6 +151,9 @@ extension WatchConnectivityManager: WCSessionDelegate {
             defaults.set(Int(recovery.rounded()), forKey: "shared_recovery")
             defaults.set(Int(min(strainPct, 100).rounded()), forKey: "shared_strain")
             print("⌚️ [Watch] ✅ Wrote R:\(Int(recovery))% S_pct:\(Int(strainPct))%")
+        }
+        if let hasRecovery = dict["metric_hasRecovery"] as? Bool {
+            defaults.set(hasRecovery, forKey: "shared_has_recovery")
         }
         if let strainRaw = dict["metric_strainRaw"] as? Double {
             defaults.set(strainRaw, forKey: "shared_strain_raw")

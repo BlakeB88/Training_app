@@ -27,10 +27,7 @@ struct StrainCalculator {
             workoutStrains.append(workoutStrain)
         }
         
-        // Combine with diminishing returns so multiple workouts always increase total,
-        // but low-strain workouts only add a little.
-        // Formula: total = 21 * (1 - Π(1 - s_i/21))
-        // This mirrors "remaining capacity" accumulation and avoids easy saturation.
+        // Add the workouts' underlying loads, then convert back to the log strain scale.
         return combineWorkoutStrains(workoutStrains)
     }
     
@@ -114,13 +111,16 @@ struct StrainCalculator {
         }
     }
 
+    /// Strain is log-scaled load (strain = 3 · log2(load + 1)), so workouts combine by
+    /// adding their loads and converting back. The bigger workout dominates and a
+    /// lighter one adds a little, e.g. 7.6 + 12.3 → ~13.4, 10 + 10 → ~12.8.
     static func combineWorkoutStrains(_ strains: [Double]) -> Double {
-        let combined = 21.0 * (1.0 - strains.reduce(1.0) { acc, strain in
+        let totalLoad = strains.reduce(0.0) { acc, strain in
             let clamped = min(max(strain, 0.0), 21.0)
-            return acc * (1.0 - clamped / 21.0)
-        })
+            return acc + (pow(2.0, clamped / 3.0) - 1.0)
+        }
 
-        return min(combined, 21.0)
+        return min(log2(totalLoad + 1.0) * 3.0, 21.0)
     }
     
     /// Calculate heart rate intensity relative to user's zones

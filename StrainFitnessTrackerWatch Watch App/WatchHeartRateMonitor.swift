@@ -27,6 +27,13 @@ final class WatchHeartRateMonitor: NSObject, ObservableObject {
     func requestAuthorization() async -> Bool {
         guard HKHealthStore.isHealthDataAvailable(),
               let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return false }
+
+        // Skip the prompt if workout write access is already granted.
+        // authorizationStatus is only reliable for share (write) types, not read types.
+        if healthStore.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized {
+            return true
+        }
+
         do {
             try await healthStore.requestAuthorization(toShare: [HKObjectType.workoutType()], read: [heartRateType])
             return true

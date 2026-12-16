@@ -34,14 +34,16 @@ final class HunterStatsViewModel: ObservableObject {
             // Use manual swim times instead of workout data
             let swimEvents = buildSwimEventsFromManualInput()
             
+            let baseXP = persistence.load()
             let inputs = HunterStatsInputs(
                 metricsHistory: metrics,
                 bodyComposition: body,
                 swimEventPRs: swimEvents,
-                xpState: persistence.load()
+                xpState: baseXP,
+                swimTimesAreSamples: swimPersistence.getAllBestTimes().isEmpty
             )
             let snapshot = statsEngine.makeSnapshot(from: inputs)
-            persistence.save(snapshot.xpState)
+            persistence.save(snapshot.xpState, base: baseXP)
             self.snapshot = snapshot
 
             // Share rank with widget + Watch
@@ -65,9 +67,11 @@ final class HunterStatsViewModel: ObservableObject {
 
             if let weight = snapshot.weight {
                 inputs.weight = weight
+                inputs.measured.insert(.weight)
             }
 
             if let leanMass = snapshot.leanBodyMass {
+                inputs.measured.insert(.leanMass)
                 inputs.fatFreeMass = leanMass
                 inputs.muscleMass = max(leanMass * 0.9, leanMass - 8)
                 if inputs.weight > 0 {
@@ -81,6 +85,7 @@ final class HunterStatsViewModel: ObservableObject {
             }
 
             if let bodyFat = snapshot.bodyFatPercentage {
+                inputs.measured.insert(.bodyFat)
                 inputs.bodyFatPercentage = bodyFat
                 inputs.subcutaneousFatPercentage = bodyFat * 0.8
                 inputs.visceralFat = max(4, (bodyFat - 8) * 0.6)
@@ -92,6 +97,7 @@ final class HunterStatsViewModel: ObservableObject {
                 let weightKg = weight * 0.45359237
                 let bmi = weightKg / (height * height)
                 inputs.bmi = (bmi * 10).rounded() / 10
+                inputs.measured.insert(.bmi)
             }
         } catch {
             print("⚠️ Failed to fetch body composition: \(error.localizedDescription)")
@@ -167,25 +173,48 @@ final class HunterStatsViewModel: ObservableObject {
     }
 }
 
+/// Stores XP so today's award is counted once, however often stats refresh.
+///
+/// Two states are kept: the total *including* the last award, and the total from
+/// before that award ("base"). On the day of the award, refreshes recompute today's XP
+/// on top of the base, replacing the earlier figure. On a later day, the last full
+/// total becomes the new base.
 private struct HunterProgressPersistence {
     private let levelKey = "hunter.level"
     private let xpKey = "hunter.xp"
     private let xpToNextKey = "hunter.xp.next"
+    private let baseLevelKey = "hunter.base.level"
+    private let baseXPKey = "hunter.base.xp"
+    private let baseXPToNextKey = "hunter.base.xp.next"
+    private let awardDayKey = "hunter.award.day"
 
+    private let defaults = UserDefaults.standard
+
+    /// The state today's XP should be added to.
     func load() -> HunterXPState {
-        let defaults = UserDefaults.standard
-        let level = defaults.integer(forKey: levelKey)
-        let storedLevel = level == 0 ? 1 : level
-        let xp = defaults.integer(forKey: xpKey)
-        let xpToNext = defaults.integer(forKey: xpToNextKey)
-        let requirement = xpToNext == 0 ? HunterLevelCurve.nextRequirement(for: storedLevel) : xpToNext
-        return HunterXPState(level: storedLevel, currentXP: xp, xpToNextLevel: requirement, earnedToday: 0)
+        if let awardDay = defaults.object(forKey: awardDayKey) as? Date,
+           Calendar.current.isDateInToday(awardDay) {
+            return state(level: baseLevelKey, xp: baseXPKey, xpToNext: baseXPToNextKey)
+        }
+        return state(level: levelKey, xp: xpKey, xpToNext: xpToNextKey)
     }
 
-    func save(_ state: HunterXPState) {
-        let defaults = UserDefaults.standard
+    /// Saves `state` (base plus today's award) along with the base it was built on.
+    func save(_ state: HunterXPState, base: HunterXPState) {
         defaults.set(state.level, forKey: levelKey)
         defaults.set(state.currentXP, forKey: xpKey)
         defaults.set(state.xpToNextLevel, forKey: xpToNextKey)
+        defaults.set(base.level, forKey: baseLevelKey)
+        defaults.set(base.currentXP, forKey: baseXPKey)
+        defaults.set(base.xpToNextLevel, forKey: baseXPToNextKey)
+        defaults.set(Date(), forKey: awardDayKey)
+    }
+
+    private func state(level levelKey: String, xp xpKey: String, xpToNext xpToNextKey: String) -> HunterXPState {
+        let level = defaults.integer(forKey: levelKey)
+        let storedLevel = level == 0 ? 1 : level
+        let xpToNext = defaults.integer(forKey: xpToNextKey)
+        let requirement = xpToNext == 0 ? HunterLevelCurve.nextRequirement(for: storedLevel) : xpToNext
+        return HunterXPState(level: storedLevel, currentXP: defaults.integer(forKey: xpKey), xpToNextLevel: requirement, earnedToday: 0)
     }
 }

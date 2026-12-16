@@ -43,7 +43,9 @@ class HealthKitManager: ObservableObject {
         // CNS readiness
         HKSeriesType.heartbeat(),
         HKObjectType.quantityType(forIdentifier: .appleSleepingWristTemperature)!,
-        HKObjectType.quantityType(forIdentifier: .heartRateRecoveryOneMinute)!
+        HKObjectType.quantityType(forIdentifier: .heartRateRecoveryOneMinute)!,
+        // Illness early-warning
+        HKObjectType.quantityType(forIdentifier: .oxygenSaturation)!
     ]
     
     private init() {}
@@ -100,7 +102,7 @@ class HealthKitManager: ObservableObject {
                     return
                 }
                 
-                let workouts = samples as? [HKWorkout] ?? []
+                let workouts = (samples as? [HKWorkout] ?? []).excludingRemoved()
                 continuation.resume(returning: workouts)
             }
             
@@ -127,7 +129,7 @@ class HealthKitManager: ObservableObject {
                     return
                 }
                 
-                let workouts = samples as? [HKWorkout] ?? []
+                let workouts = (samples as? [HKWorkout] ?? []).excludingRemoved()
                 continuation.resume(returning: workouts)
             }
             
@@ -308,6 +310,13 @@ class HealthKitManager: ObservableObject {
             to: endDate
         )
         return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    }
+
+    /// Blood oxygen between two dates as fractions (0-1): mean and lowest reading.
+    func fetchOxygenSaturation(from startDate: Date, to endDate: Date) async throws -> (mean: Double, min: Double)? {
+        let values = try await fetchQuantityValues(.oxygenSaturation, unit: .percent(), from: startDate, to: endDate)
+        guard let lowest = values.min() else { return nil }
+        return (values.reduce(0, +) / Double(values.count), lowest)
     }
 
     /// Values of a quantity type whose samples start in the range, oldest first.

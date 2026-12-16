@@ -35,17 +35,13 @@ struct HealthMonitorDetailView: View {
                     metricsSection
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 100)
+                .padding(.bottom, 8)
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Text("Health Monitor")
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundColor(.primaryText)
-            }
-        }
+        // A real title: oversized text in a toolbar item gets folded into an empty
+        // "…" button on iOS 26
+        .navigationTitle("Health Monitor")
+        .navigationBarTitleDisplayMode(.large)
     }
 
     // MARK: - Summary Card

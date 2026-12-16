@@ -110,9 +110,10 @@ class BackgroundTaskManager {
         // Schedule next refresh
         scheduleRefresh()
         
-        // Quick refresh operation
-        Task {
+        // Quick refresh operation, then let the watch push leave before finishing
+        Task { @MainActor in
             await DataSyncService.shared.quickSync()
+            await PhoneConnectivityManager.shared.waitForPendingTransfers()
             task.setTaskCompleted(success: true)
         }
     }

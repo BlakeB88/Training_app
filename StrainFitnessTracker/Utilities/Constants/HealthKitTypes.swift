@@ -62,6 +62,11 @@ struct HealthKitTypes {
             types.insert(heartRateRecovery)
         }
 
+        // Illness early-warning
+        if let oxygenSaturation = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) {
+            types.insert(oxygenSaturation)
+        }
+
         return types
     }()
     

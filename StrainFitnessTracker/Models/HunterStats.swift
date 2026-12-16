@@ -364,6 +364,12 @@ struct BodyCompositionInputs {
     var bmr: Double
     var metabolicAge: Double
     var proteinPercentage: Double
+    /// Which values came from Health; the rest are defaults used only for scoring.
+    var measured: Set<BodyMeasurement> = []
+}
+
+enum BodyMeasurement: Hashable {
+    case weight, bodyFat, leanMass, bmi
 }
 
 struct HunterStatsInputs {
@@ -371,6 +377,8 @@ struct HunterStatsInputs {
     let bodyComposition: BodyCompositionInputs
     let swimEventPRs: [SwimEventInput]
     let xpState: HunterXPState
+    /// True when no swim times were entered and sample times stand in for them.
+    var swimTimesAreSamples: Bool = false
 }
 
 // MARK: - Helpers

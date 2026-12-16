@@ -20,11 +20,18 @@ struct StrainFitnessTrackerApp: App {
     init() {
         print("🚀 App launching...")
         PhoneConnectivityManager.shared.activate()
+        // Both must be set up during launch, including background launches by
+        // HealthKit or the system, so new data reaches the watch face promptly
+        BackgroundTaskManager.shared.registerBackgroundTasks()
+        BackgroundSyncCoordinator.shared.start()
     }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                // The app is designed dark only. Without this, a phone in Light mode
+                // renders system text (titles, lists) black on the app's black backgrounds.
+                .preferredColorScheme(.dark)
                 .task {
                     // Request permissions on first launch
                     if !hasRequestedPermissions {
@@ -47,6 +54,8 @@ struct StrainFitnessTrackerApp: App {
                         }
                         #endif
                     case .background:
+                        // Periodic fallback for when no new HealthKit data arrives
+                        BackgroundTaskManager.shared.scheduleRefresh()
                         #if canImport(CreateML)
                         MLTrainingScheduler.shared.handleAppBackground()
                         #endif

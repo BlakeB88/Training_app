@@ -1,6 +1,7 @@
 import WatchConnectivity
 import SwiftUI
 import Combine
+import WidgetKit
 
 /// Receives data sent from the Watch app via WatchConnectivity.
 /// Currently used for Watch battery level display on the dashboard.
@@ -28,29 +29,82 @@ class PhoneConnectivityManager: NSObject, ObservableObject {
 
     // MARK: - Send metrics to Watch
 
-    /// Call this whenever new metrics are saved so the Watch updates without needing a relaunch.
-    func sendMetricsToWatch(recovery: Double, strainRaw: Double, sleepScore: Double, rank: String) {
+    /// Shares today's numbers with the iPhone widget and the watch. Called after every
+    /// sync of today, including background syncs, so the watch face doesn't wait for
+    /// the dashboard to be opened.
+    func pushToday(_ metrics: SimpleDailyMetrics) {
+        guard Calendar.current.isDateInToday(metrics.date) else { return }
+
+        let sleepScore = SleepScoreCalculator.score(for: metrics)
+        let strainPercentage = min((metrics.strain / 21.0) * 100.0, 100.0)
+        DataSharingManager.shared.saveMetrics(recovery: metrics.recovery ?? 0, strain: strainPercentage, exertion: nil)
+        if let sleepHours = metrics.sleepDuration, sleepHours > 0 {
+            DataSharingManager.shared.saveSleep(sleepHours)
+        }
+        DataSharingManager.shared.saveSleepScore(sleepScore)
+        DataSharingManager.shared.saveStrainRaw(metrics.strain)
+        WidgetCenter.shared.reloadAllTimelines()
+
+        sendMetricsToWatch(
+            recovery: metrics.recovery,
+            strainRaw: metrics.strain,
+            sleepScore: sleepScore,
+            rank: DataSharingManager.shared.getRank() ?? "E"
+        )
+    }
+
+    /// Last payload sent, so identical pushes in quick succession (several dashboard
+    /// loads at launch) aren't each sent to the watch.
+    private var lastPayloadSignature: String?
+    private var lastPayloadSent: Date?
+    static let hasRecoveryKey = "watch_hasRecovery"
+    /// The last values sent as a complication transfer. Those wake the watch app right
+    /// away but are limited to ~50 a day, so they're only spent when values change.
+    private static let complicationSignatureKey = "watch_lastComplicationSignature"
+
+    func sendMetricsToWatch(recovery: Double?, strainRaw: Double, sleepScore: Double, rank: String) {
         guard WCSession.default.activationState == .activated else {
             print("⌚️ WCSession not activated — cannot send metrics to Watch")
             return
         }
 
+        UserDefaults.standard.set(recovery != nil, forKey: Self.hasRecoveryKey)
         var payload: [String: Any] = [
-            "metric_recovery":   recovery,
-            "metric_strainRaw":  strainRaw,
-            "metric_sleepScore": Int(sleepScore.rounded()),
-            "metric_rank":       rank
+            "metric_recovery":    recovery ?? 0,
+            "metric_hasRecovery": recovery != nil,
+            "metric_strainRaw":   strainRaw,
+            "metric_sleepScore":  Int(sleepScore.rounded()),
+            "metric_rank":        rank
         ]
         if let cns = Self.todayCNSScore() {
             payload["metric_cns"] = cns
         }
 
-        // updateApplicationContext delivers even when Watch isn't reachable
+        let signature = payload.keys.sorted().map { "\($0)=\(payload[$0]!)" }.joined(separator: "&")
+        if signature == lastPayloadSignature, let sent = lastPayloadSent, Date().timeIntervalSince(sent) < 30 {
+            return
+        }
+        lastPayloadSignature = signature
+        lastPayloadSent = Date()
+
+        // updateApplicationContext delivers even when Watch isn't reachable, but the
+        // watch may hold it until its app next runs
         do {
             try WCSession.default.updateApplicationContext(payload)
-            print("⌚️ Sent metrics context to Watch — R:\(Int(recovery))% S:\(String(format:"%.1f",strainRaw)) rank:\(rank)")
+            print("⌚️ Sent metrics context to Watch — R:\(recovery.map { "\(Int($0))%" } ?? "--") S:\(String(format:"%.1f",strainRaw)) rank:\(rank)")
         } catch {
             print("⌚️ updateApplicationContext failed: \(error)")
+        }
+
+        // With the complication on the active watch face, this wakes the watch app in
+        // the background right away so the face updates without opening anything
+        let defaults = UserDefaults.standard
+        if WCSession.default.isComplicationEnabled,
+           WCSession.default.remainingComplicationUserInfoTransfers > 0,
+           signature != defaults.string(forKey: Self.complicationSignatureKey) {
+            WCSession.default.transferCurrentComplicationUserInfo(payload)
+            defaults.set(signature, forKey: Self.complicationSignatureKey)
+            print("⌚️ Sent complication update (\(WCSession.default.remainingComplicationUserInfoTransfers) left today)")
         }
 
         // Also fire a real-time message if Watch is reachable (foreground)
@@ -69,6 +123,15 @@ class PhoneConnectivityManager: NSObject, ObservableObject {
         try? WCSession.default.updateApplicationContext(context)
         if WCSession.default.isReachable {
             WCSession.default.sendMessage(["metric_cns": score], replyHandler: nil, errorHandler: nil)
+        }
+    }
+
+    /// Lets queued background work (a HealthKit wake-up) finish sending before iOS
+    /// suspends the app again.
+    func waitForPendingTransfers(timeout: TimeInterval = 10) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !WCSession.default.outstandingUserInfoTransfers.isEmpty, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
         }
     }
 
@@ -129,7 +192,17 @@ extension PhoneConnectivityManager: WCSessionDelegate {
 
     // Real-time message — no reply expected (battery updates from Watch)
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        Task { @MainActor in applyContext(message) }
+        let check = CNSWatchCheck(payload: message)
+        let symptoms = IllnessSymptomCheck(payload: message)
+        Task { @MainActor in
+            if let check {
+                DataSyncService.shared.applyWatchCNSCheck(check)
+            } else if let symptoms {
+                DataSyncService.shared.applySymptomCheck(symptoms)
+            } else {
+                applyContext(message)
+            }
+        }
     }
 
     // Real-time message WITH reply — Watch is requesting a metrics push
@@ -151,8 +224,10 @@ extension PhoneConnectivityManager: WCSessionDelegate {
             let sleepScore = DataSharingManager.shared.getSleepScore() ?? 0
             let rank       = DataSharingManager.shared.getRank()       ?? "E"
 
+            let hasRecovery = UserDefaults.standard.object(forKey: Self.hasRecoveryKey) as? Bool ?? true
             var response: [String: Any] = [
                 "metric_recovery":   recovery,
+                "metric_hasRecovery": hasRecovery,
                 "metric_strainRaw":  strainRaw,
                 "metric_sleepScore": sleepScore,
                 "metric_rank":       rank
@@ -167,6 +242,11 @@ extension PhoneConnectivityManager: WCSessionDelegate {
 
     // Queued transfer — the watch sends CNS morning checks this way so none are lost
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        if let symptoms = IllnessSymptomCheck(payload: userInfo) {
+            // Keyed by day, so the message and its queued copy just overwrite each other
+            Task { @MainActor in DataSyncService.shared.applySymptomCheck(symptoms) }
+            return
+        }
         guard let check = CNSWatchCheck(payload: userInfo) else { return }
         Task { @MainActor in
             DataSyncService.shared.applyWatchCNSCheck(check)
